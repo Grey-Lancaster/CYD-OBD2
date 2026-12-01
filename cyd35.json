@@ -1,6 +1,6 @@
 {
-  "name": "CYD-OBD 0.3 (3.5in ST7796)",
-  "version": "0.3",
+  "name": "CYD-OBD 0.5 (3.5in ST7796)",
+  "version": "0.5",
   "new_install_prompt_erase": true,
   "builds": [
     {
