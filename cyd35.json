@@ -5,6 +5,7 @@
   "builds": [
     {
       "chipFamily": "ESP32",
+      "improv": false,
       "parts": [
         { "path": "cyd35.bin", "offset": 0 }
       ]
