@@ -29,6 +29,18 @@ OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chev
 
 The dot at the top right is green when data is arriving, amber when the adapter is connected but the truck isn't answering (key off), and red when Bluetooth is down.
 
+## Home mode (WiFi)
+
+Bring the CYD into the house to read its saved code history on your phone or computer, or to update it.
+
+- **When it starts:** the CYD always tries the truck's adapter first. If it can't reach it 3 times in a row (about a minute), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. Bluetooth is shut down and WiFi starts.
+- **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.6.8). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to 5 networks. The **WIFI** button on the home screen opens the picker again.
+- **Web page:** `http://cyd-obd2.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
+- **Firmware updates over WiFi:** `http://cyd-obd2.local/update` (ElegantOTA). Upload `firmware.bin` (the app only, not a `*-factory.bin`). Settings and history are kept.
+- **Back to the truck:** tap **TRUCK MODE**, or just power the CYD up in the truck. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the truck again.
+
+Flash layout (`partitions.csv`): two 1.94 MB app slots for OTA, with NVS (settings and history) at the same place as before. **Going from v0.4 or older to v0.5 needs one USB or web-installer flash** because the layout changed. After that, `/update` works.
+
 ## First start
 
 1. **Touch calibration:** tap the 5 crosshairs. Hold a finger on the screen during startup to redo it later.
@@ -53,7 +65,7 @@ Releases (`v*` tags) are built by GitHub Actions and carry `CYD-OBD-<build>-fact
 
 ## Build / flash
 
-PlatformIO (`platform = espressif32@6.10.0`, Arduino-ESP32 2.0.17, `huge_app.csv` partitions):
+PlatformIO (`platform = espressif32@6.10.0`, Arduino-ESP32 2.0.17, `partitions.csv`: two OTA app slots):
 
 ```
 pio run -e cyd -t upload
@@ -61,7 +73,7 @@ pio run -e cyd -t upload
 
 Prebuilt `cyd` binaries are in `bin/`. On Windows, `.\flash.ps1` finds the CH340 port and flashes them with esptool.
 
-Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`. Trouble codes are parsed by this project rather than by ELMduino, because ELMduino's parser assumes the CAN reply layout and misreads J1850 replies.
+Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`, TouchWifiProvisioner 1.6.8 with `lvgl/lvgl@8.4.0` (`src/lv_conf.h` is trimmed to what the picker uses), ElegantOTA. Trouble codes are parsed by this project rather than by ELMduino, because ELMduino's parser assumes the CAN reply layout and misreads J1850 replies.
 
 ## Power
 

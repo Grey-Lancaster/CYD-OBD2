@@ -24,9 +24,17 @@
 #include <BluetoothSerial.h>
 #include <ELMduino.h>
 #include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <ElegantOTA.h>
+#include <lvgl.h>
+#include <TouchWifiProvisioner.h>
+#include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.4"
+#define FW_VERSION "0.5"
+#define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
 #define XPT2046_IRQ 36
@@ -63,7 +71,8 @@ ELM327 elm;
 Preferences prefs;
 
 // ------------------------------------------------------------------ state
-enum AppState { ST_PICK, ST_CONNECT, ST_INIT, ST_RUN };
+enum AppState { ST_PICK, ST_CONNECT, ST_INIT, ST_RUN, ST_HOME };
+static void enterHome();
 enum Page { PG_GAUGES, PG_MORE, PG_CODES, PG_LINK };
 static AppState state = ST_CONNECT;
 static Page page = PG_GAUGES;
@@ -844,6 +853,7 @@ static void histStartDrive() {
   vehTag = vin.length() == 17 ? vin.substring(9) : String(profile->id);
   if (driveCountedFor == vehTag) return;
   String key = "dv_" + vehTag;
+  prefs.putString(("vn_" + vehTag).c_str(), (vinYear ? String(vinYear) + " " : String("")) + profile->name);
   currentDrive = prefs.getUShort(key.c_str(), 0) + 1;
   prefs.putUShort(key.c_str(), currentDrive);
   driveCountedFor = vehTag;
@@ -1585,7 +1595,8 @@ struct Found {
 };
 static Found found[5];
 static int foundCount = 0;
-static const Btn BTN_RESCAN = {60, 200, 200, 36};
+static const Btn BTN_RESCAN = {4, 200, 152, 36};
+static const Btn BTN_PICKHOME = {164, 200, 152, 36};
 
 static bool looksLikeObd(String n) {
   n.toUpperCase();
@@ -1619,6 +1630,7 @@ static void drawPickList() {
     tft.drawString(macToString(found[i].mac), W - 16, y + 14, 2);
   }
   drawButton(BTN_RESCAN, "SCAN AGAIN", C_ACCENT);
+  drawButton(BTN_PICKHOME, "WIFI (HOME)", C_TEXT);
 }
 
 static void useAdapter(const Found &f) {
@@ -1664,15 +1676,18 @@ static void enterPick() {
 }
 
 // ------------------------------------------------------------------ connecting
-static const Btn BTN_RETRY = {4, 196, 152, 40};
-static const Btn BTN_PICK = {164, 196, 152, 40};
+static const Btn BTN_RETRY = {4, 200, 100, 36};
+static const Btn BTN_PICK = {110, 200, 100, 36};
+static const Btn BTN_HOME = {216, 200, 100, 36};
 static uint32_t nextAttempt = 0;
 static int connectTries = 0;
+static int connectFails = 0;  // in a row; 3 = not in the truck: home mode
 
 static void showConnectProblem(const char *title, const String &l1, const String &l2) {
   showMessage(title, l1, l2, C_WARN);
-  drawButton(BTN_RETRY, "RETRY NOW", C_ACCENT);
+  drawButton(BTN_RETRY, "RETRY", C_ACCENT);
   drawButton(BTN_PICK, "NEW ADAPTER", C_WARN);
+  drawButton(BTN_HOME, "WIFI", C_TEXT);
 }
 
 static void enterInit() {
@@ -1689,11 +1704,17 @@ static void tryConnect() {
   if (ok) {
     Serial.println("Bluetooth connected");
     connectTries = 0;
+    connectFails = 0;
     enterInit();
   } else {
     Serial.println("Bluetooth connect failed");
-    showConnectProblem("Can't reach adapter", "Is it plugged in, key ON, and not", "connected to your phone? Retrying...");
-    nextAttempt = millis() + 8000;
+    if (++connectFails >= 3) {  // adapter out of reach: probably in the house
+      enterHome();
+      return;
+    }
+    showConnectProblem("Can't reach adapter", "Key ON, phone Bluetooth off? Retrying.",
+                       String("WiFi home mode after ") + (3 - connectFails) + (3 - connectFails == 1 ? " more try." : " more tries."));
+    nextAttempt = millis() + 6000;
   }
 }
 
@@ -1756,6 +1777,280 @@ static void tryInit() {
   drawPage();
 }
 
+// ------------------------------------------------------------------ home mode (WiFi)
+// When the adapter can't be reached (the CYD was brought into the house) or WIFI is
+// tapped: Bluetooth is shut down for good (memory handed to WiFi), WiFi joins a saved
+// network or shows the TouchWifiProvisioner picker, and a web page at
+// http://cyd-obd2.local shows the saved code history. /update takes firmware over WiFi.
+// Going back to truck mode = restart (TRUCK MODE button, or just power it in the truck).
+static WebServer web(80);
+static bool homeLvReady = false;
+static bool homeWifiUp = false;
+static bool homeServicesUp = false;
+static bool homePickerOpen = false;
+static bool homeOtaRunning = false;
+static uint32_t homeSince = 0;
+static uint32_t homeLastTouch = 0;
+static lv_disp_draw_buf_t lvDrawBuf;
+static lv_color_t lvPixels[320 * 10];
+
+static void lvFlush(lv_disp_drv_t *disp, const lv_area_t *a, lv_color_t *colors) {
+  uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
+  tft.setSwapBytes(true);
+  tft.pushImage(a->x1, a->y1, w, h, (uint16_t *)&colors->full);  // respects the 3.5" viewport
+  tft.setSwapBytes(false);
+  lv_disp_flush_ready(disp);
+}
+
+static void lvTouch(lv_indev_drv_t *, lv_indev_data_t *data) {
+  int x, y;
+  if (touchXY(x, y)) {
+    data->state = LV_INDEV_STATE_PR;
+    data->point.x = x;
+    data->point.y = y;
+    homeLastTouch = millis();
+  } else {
+    data->state = LV_INDEV_STATE_REL;
+  }
+}
+
+static String htmlEscape(const String &s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '&') o += "&amp;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+static String vehicleName(const char *tag) {
+  return prefs.getString((String("vn_") + tag).c_str(), String(tag));
+}
+
+// Distinct vehicle tags in the history
+static int histVehicles(String *tags, int max) {
+  int n = 0;
+  for (int i = 0; i < histCount; i++) {
+    bool seen = false;
+    for (int k = 0; k < n; k++) seen |= tags[k] == hist[i].veh;
+    if (!seen && n < max) tags[n++] = hist[i].veh;
+  }
+  return n;
+}
+
+static void handleRoot() {
+  String h;
+  h.reserve(8000);
+  h += F("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+         "<title>CYD-OBD2</title><style>"
+         ":root{--bg:#f4f5f7;--card:#fff;--tx:#1d2330;--mu:#5d6676;--ed:#dde1e7;--ac:#0a84c6;--bad:#c62828;--warn:#b26a00}"
+         "@media(prefers-color-scheme:dark){:root{--bg:#11151c;--card:#1a2029;--tx:#e6e9ef;--mu:#9aa3b2;--ed:#2c3440;--ac:#2aa8ec;--bad:#ff6b6b;--warn:#f0a63a}}"
+         "body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,sans-serif}"
+         "main{max-width:900px;margin:0 auto;padding:20px 16px 40px}h1{margin:0 0 4px}h2{margin:0 0 10px;font-size:1.15rem}"
+         ".card{background:var(--card);border:1px solid var(--ed);border-radius:10px;padding:16px;margin:14px 0;overflow-x:auto}"
+         ".mu{color:var(--mu)}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--ed);vertical-align:top}"
+         "th{color:var(--mu);font-weight:600}.code{font-weight:700;white-space:nowrap}.st{color:var(--bad)}.pe{color:var(--warn)}.cl{color:var(--mu)}"
+         "a{color:var(--ac)}.ff{font-size:.88rem;color:var(--mu)}</style></head><body><main>");
+  h += F("<h1>CYD-OBD2</h1><p class='mu'>Saved trouble code history. Firmware v" FW_VERSION " &middot; <a href='/update'>Firmware update</a> &middot; <a href='/api/history'>JSON</a></p>");
+
+  String tags[8];
+  int nv = histVehicles(tags, 8);
+  if (nv == 0) h += F("<div class='card'>No codes recorded yet. Codes are saved each time the CYD reads them in the truck.</div>");
+  for (int v = 0; v < nv; v++) {
+    String key = "dv_" + tags[v];
+    h += "<div class='card'><h2>" + htmlEscape(vehicleName(tags[v].c_str())) + "</h2><p class='mu'>Tag " + htmlEscape(tags[v]) +
+         " &middot; " + prefs.getUShort(key.c_str(), 0) + " drives so far</p>";
+    h += F("<table><tr><th>Code</th><th>Description</th><th>Status</th><th>Seen</th></tr>");
+    for (int i = 0; i < histCount; i++) {
+      const HistEntry &e = hist[i];
+      if (tags[v] != e.veh) continue;
+      const char *cls = (e.flags & HF_CLEARED) ? "cl" : (e.flags & HF_STORED) ? "st" : "pe";
+      String status = (e.flags & HF_CLEARED) ? String("Cleared (drive ") + e.clearedDrive + ")"
+                      : (e.flags & HF_STORED) ? String("Stored") : String("Pending");
+      h += String("<tr><td class='code ") + cls + "'>" + e.code + "</td><td>" + htmlEscape(dtcFullDescription(e.code));
+      if (e.ff.valid)
+        h += String("<div class='ff'>Freeze frame: ") + e.ff.rpm + " rpm, " + e.ff.mph + " mph, coolant " + e.ff.coolF +
+             " F, intake " + e.ff.iatF + " F, load " + e.ff.load + "%, trims " + e.ff.stft + "/" + e.ff.ltft + "%</div>";
+      h += String("</td><td class='") + cls + "'>" + status + "</td><td>" + e.drives + (e.drives == 1 ? " drive" : " drives") +
+           "<div class='ff'>first #" + e.firstDrive + ", last #" + e.lastDrive + "</div></td></tr>";
+    }
+    h += F("</table></div>");
+  }
+  h += F("</main></body></html>");
+  web.send(200, "text/html", h);
+}
+
+static void handleJson() {
+  String j = "[";
+  for (int i = 0; i < histCount; i++) {
+    const HistEntry &e = hist[i];
+    if (i) j += ",";
+    j += String("{\"vehicle\":\"") + e.veh + "\",\"code\":\"" + e.code + "\",\"stored\":" + ((e.flags & HF_STORED) ? "true" : "false") +
+         ",\"pending\":" + ((e.flags & HF_PENDING) ? "true" : "false") + ",\"cleared\":" + ((e.flags & HF_CLEARED) ? "true" : "false") +
+         ",\"firstDrive\":" + e.firstDrive + ",\"lastDrive\":" + e.lastDrive + ",\"drives\":" + e.drives;
+    if (e.ff.valid)
+      j += String(",\"freezeFrame\":{\"rpm\":") + e.ff.rpm + ",\"mph\":" + e.ff.mph + ",\"coolantF\":" + e.ff.coolF +
+           ",\"intakeF\":" + e.ff.iatF + ",\"load\":" + e.ff.load + ",\"stft\":" + e.ff.stft + ",\"ltft\":" + e.ff.ltft + "}";
+    j += "}";
+  }
+  j += "]";
+  web.send(200, "application/json", j);
+}
+
+static const Btn HOME_BTNS[3] = {{4, 200, 100, 36}, {110, 200, 100, 36}, {216, 200, 100, 36}};
+
+static void drawHome() {
+  tft.fillScreen(C_BG);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_ACCENT, C_BG);
+  tft.drawString("Home mode", 8, 6, 4);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString("v" FW_VERSION, W - 8, 12, 2);
+  tft.setTextDatum(TL_DATUM);
+  int y = 40;
+  if (homeWifiUp) {
+    tft.setTextColor(C_GOOD, C_BG);
+    drawFit(String("WiFi: ") + WiFi.SSID(), 8, y, 2, W - 16);
+    y += 20;
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString("http://" HOSTNAME ".local", 8, y, 4);
+    y += 28;
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString(String("or http://") + WiFi.localIP().toString(), 8, y, 2);
+    y += 24;
+  } else {
+    tft.setTextColor(C_WARN, C_BG);
+    tft.drawString("WiFi: connecting...", 8, y, 2);
+    y += 22;
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("Trying the saved networks. The network", 8, y, 2);
+    tft.drawString("picker opens if none is in range.", 8, y + 18, 2);
+    tft.drawString("No WiFi for 3 minutes: back to truck mode.", 8, y + 36, 2);
+    return;  // buttons only once WiFi is up (the picker may take over the screen)
+  }
+  String tags[8];
+  int nv = histVehicles(tags, 8);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(String("Saved codes: ") + histCount + (nv ? String(" (") + nv + (nv == 1 ? " vehicle)" : " vehicles)") : String("")), 8, y, 2);
+  y += 20;
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString("Web page: history + firmware update.", 8, y, 2);
+  y += 18;
+  tft.drawString("Back to the truck: TRUCK MODE or power", 8, y, 2);
+  tft.drawString("it up in the truck.", 8, y + 18, 2);
+  drawButton(HOME_BTNS[0], "TRUCK MODE", C_ACCENT);
+  drawButton(HOME_BTNS[1], "WIFI", C_TEXT);
+  drawButton(HOME_BTNS[2], dimmed ? "BRIGHT" : "DIM", C_LABEL);
+}
+
+static void homeStartServices() {
+  if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
+  web.on("/", handleRoot);
+  web.on("/api/history", handleJson);
+  ElegantOTA.begin(&web);
+  ElegantOTA.onStart([]() {
+    homeOtaRunning = true;
+    showMessage("Updating firmware", "Receiving over WiFi...", "Don't unplug the CYD.");
+  });
+  ElegantOTA.onEnd([](bool ok) {
+    homeOtaRunning = false;
+    if (ok) showMessage("Update done", "Restarting...", "", C_GOOD);
+    else {
+      showMessage("Update failed", "The old firmware is still installed.", "", C_BAD);
+      delay(2500);
+      drawHome();
+    }
+  });
+  web.begin();
+  homeServicesUp = true;
+  Serial.println("Home mode: web page at http://" HOSTNAME ".local");
+}
+
+static void enterHome() {
+  if (state == ST_HOME) return;
+  state = ST_HOME;
+  showMessage("Home mode", "Bluetooth off, starting WiFi...");
+  // Bluetooth is not coming back without a restart: stop it and give its memory to WiFi.
+  SerialBT.end();
+  if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
+
+  if (!homeLvReady) {
+    lv_init();
+    lv_disp_draw_buf_init(&lvDrawBuf, lvPixels, nullptr, sizeof(lvPixels) / sizeof(lvPixels[0]));
+    static lv_disp_drv_t dispDrv;
+    lv_disp_drv_init(&dispDrv);
+    dispDrv.hor_res = W;
+    dispDrv.ver_res = H;
+    dispDrv.flush_cb = lvFlush;
+    dispDrv.draw_buf = &lvDrawBuf;
+    lv_disp_drv_register(&dispDrv);
+    static lv_indev_drv_t indevDrv;
+    lv_indev_drv_init(&indevDrv);
+    indevDrv.type = LV_INDEV_TYPE_POINTER;
+    indevDrv.read_cb = lvTouch;
+    lv_indev_drv_register(&indevDrv);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
+    homeLvReady = true;
+  }
+  TouchWifiProvisioner::setOnDisconnected([]() {
+    homeWifiUp = false;
+    if (!homePickerOpen && !homeOtaRunning) drawHome();
+  });
+  TouchWifiProvisioner::begin(lv_scr_act(), HOSTNAME, [](const String &ip) {
+    homeWifiUp = true;
+    homePickerOpen = false;
+    Serial.println("Home mode: WiFi up, " + ip);
+    if (!homeServicesUp) homeStartServices();
+    drawHome();
+  });
+  lv_timer_handler();  // LVGL's first full-screen paint, before our own screen goes on top
+  homeSince = millis();
+  homeLastTouch = millis();
+  if (!homeWifiUp) drawHome();
+}
+
+static void homeLoop() {
+  TouchWifiProvisioner::loop();
+  // LVGL only runs while the library's own screens (language, picker, keyboard) may be up.
+  if (!homeWifiUp || homePickerOpen) lv_timer_handler();
+  if (homeServicesUp) {
+    web.handleClient();
+    ElegantOTA.loop();
+  }
+  // Not at home after all (no WiFi for 3 minutes, nobody touching): try the truck again.
+  if (!homeWifiUp && !homePickerOpen && millis() - homeSince > 180000 && millis() - homeLastTouch > 180000) {
+    showMessage("No WiFi here", "Trying the truck again...", "", C_WARN);
+    delay(1500);
+    ESP.restart();
+  }
+}
+
+static void homeTap(int x, int y) {
+  homeLastTouch = millis();
+  if (hit(HOME_BTNS[0], x, y)) {
+    showMessage("Truck mode", "Restarting...");
+    delay(500);
+    ESP.restart();
+  } else if (hit(HOME_BTNS[1], x, y)) {
+    homePickerOpen = true;
+    TouchWifiProvisioner::openPicker([]() {
+      homePickerOpen = false;
+      drawHome();
+    });
+  } else if (hit(HOME_BTNS[2], x, y)) {
+    dimmed = !dimmed;
+    prefs.putBool("dim", dimmed);
+    setBacklight();
+    drawHome();
+  }
+}
+
 // ------------------------------------------------------------------ touch dispatch
 static void handleTap(int x, int y) {
   Serial.printf("Tap %d,%d\n", x, y);
@@ -1763,6 +2058,10 @@ static void handleTap(int x, int y) {
     case ST_PICK:
       if (hit(BTN_RESCAN, x, y)) {
         scanAdapters();
+        return;
+      }
+      if (hit(BTN_PICKHOME, x, y)) {
+        enterHome();
         return;
       }
       for (int i = 0; i < foundCount; i++) {
@@ -1778,6 +2077,11 @@ static void handleTap(int x, int y) {
     case ST_INIT:
       if (hit(BTN_RETRY, x, y)) nextAttempt = 0;
       else if (hit(BTN_PICK, x, y)) enterPick();
+      else if (hit(BTN_HOME, x, y)) enterHome();
+      return;
+
+    case ST_HOME:
+      homeTap(x, y);
       return;
 
     case ST_RUN:
@@ -1881,6 +2185,14 @@ void setup() {
 
 void loop() {
   int x, y;
+  if (state == ST_HOME) {
+    // Until WiFi is up the library's screens may be showing and LVGL reads the touch
+    // panel itself; the home screen's buttons only work once WiFi is connected.
+    if (homeWifiUp && !homePickerOpen && getTap(x, y)) handleTap(x, y);
+    homeLoop();
+    delay(1);
+    return;
+  }
   if (getTap(x, y)) handleTap(x, y);
 
   switch (state) {
