@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Web installer for CYD-OBD: OBD-II gauges and trouble codes on an ESP32 Cheap Yellow Display with a Bluetooth ELM327 adapter.">
+  <meta name="author" content="Grey Lancaster">
+  <title>CYD-OBD Installer</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10.1.0/dist/web/install-button.js?module"></script>
+  <style>
+    :root {
+      --bg: #f4f5f7; --card: #ffffff; --text: #1d2330; --muted: #5d6676; --edge: #dde1e7;
+      --accent: #0a84c6; --accent-text: #ffffff; --warn: #b26a00; --good: #1f8a3b; --code: #eef1f5;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #11151c; --card: #1a2029; --text: #e6e9ef; --muted: #9aa3b2; --edge: #2c3440;
+        --accent: #2aa8ec; --accent-text: #08121a; --warn: #f0a63a; --good: #4cc46c; --code: #232b36;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    main { max-width: 760px; margin: 0 auto; padding: 28px 16px 60px; }
+    h1 { font-size: 1.9rem; margin: 0 0 4px; }
+    h2 { font-size: 1.2rem; margin: 0 0 12px; }
+    .lead { color: var(--muted); margin: 0 0 24px; }
+    .card {
+      background: var(--card); border: 1px solid var(--edge); border-radius: 12px;
+      padding: 20px; margin-bottom: 18px;
+    }
+    label { font-weight: 600; display: block; margin-bottom: 6px; }
+    select {
+      width: 100%; font: inherit; padding: 10px 12px; border-radius: 8px;
+      border: 1px solid var(--edge); background: var(--bg); color: var(--text);
+    }
+    .hint { color: var(--muted); font-size: 0.92rem; margin: 8px 0 16px; }
+    esp-web-install-button { display: block; margin-top: 6px; }
+    esp-web-install-button button[slot="activate"] {
+      font: 600 1rem system-ui, sans-serif; padding: 12px 22px; border: 0; border-radius: 8px;
+      background: var(--accent); color: var(--accent-text); cursor: pointer;
+    }
+    .unsupported { color: var(--warn); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.95rem; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--edge); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .tag { display: inline-block; font-size: 0.8rem; padding: 1px 8px; border-radius: 99px; border: 1px solid currentColor; }
+    .tag.good { color: var(--good); }
+    .tag.warn { color: var(--warn); }
+    ol, ul { padding-left: 22px; margin: 0; }
+    li { margin-bottom: 6px; }
+    code { background: var(--code); padding: 1px 6px; border-radius: 5px; font-size: 0.9em; }
+    a { color: var(--accent); }
+    .foot { color: var(--muted); font-size: 0.88rem; text-align: center; margin-top: 28px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>CYD-OBD</h1>
+  <p class="lead">OBD-II gauges and trouble codes on an ESP32 "Cheap Yellow Display", using a Bluetooth ELM327 adapter. Version <strong>0.3</strong>.</p>
+
+  <section class="card">
+    <h2>Install</h2>
+    <label for="board">Your board</label>
+    <select id="board">
+      <option value="cyd.json">2.8" CYD, ILI9341: the standard CYD (try this first)</option>
+      <option value="cyd2usb.json">2.8" CYD, ST7789: some "2 USB" boards</option>
+      <option value="cyd2b.json">2.8" CYD, ILI9341 inverted colours</option>
+      <option value="cyd35.json">3.5" CYD, ST7796 480×320</option>
+    </select>
+    <p class="hint">Pick by display, not by number of USB ports. Wrong choice = white screen or a negative picture. Nothing is damaged; flash another one. You don't pick a vehicle here: the CYD reads the VIN and sets itself up.</p>
+    <esp-web-install-button id="install" manifest="cyd.json">
+      <button slot="activate">Install to CYD</button>
+      <span slot="unsupported" class="unsupported">This browser can't flash boards. Use Chrome or Edge on a computer.</span>
+      <span slot="not-allowed" class="unsupported">The page must be opened over https.</span>
+    </esp-web-install-button>
+    <p class="hint">Plug the CYD in by USB, click Install and choose its serial port. No port listed? Install the <a href="https://www.wch-ic.com/downloads/CH341SER_EXE.html" target="_blank" rel="noopener">CH340 driver</a> and try again.</p>
+  </section>
+
+  <section class="card">
+    <h2>You also need</h2>
+    <ul>
+      <li>A <strong>Bluetooth Classic ELM327</strong> adapter: the common cheap kind that shows up in Android's Bluetooth list and pairs with PIN <code>1234</code> or <code>0000</code>. BLE-only and WiFi adapters don't work with the CYD.</li>
+      <li>A vehicle with OBD-II: 1996 or newer in the US (2001+ petrol, 2004+ diesel in Europe).</li>
+      <li>USB power in the vehicle for the CYD.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Vehicles</h2>
+    <p class="hint" style="margin-top:0">Every OBD-II vehicle gets the standard gauges and trouble codes. These have extra setup:</p>
+    <table>
+      <thead><tr><th>Vehicle</th><th>Bus</th><th>Extras</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>2006 Hummer H3</td><td>J1850 VPW</td><td>Inline 5 (bank 1 only)</td><td><span class="tag warn">not yet tested</span></td></tr>
+        <tr><td>2011 Chevy Silverado</td><td>CAN 500k</td><td>V8 bank 2 trims, transmission temp (experimental)</td><td><span class="tag warn">not yet tested</span></td></tr>
+        <tr><td>Any other OBD-II vehicle</td><td>auto</td><td>Standard gauges and codes</td><td><span class="tag good">generic</span></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>First start</h2>
+    <ol>
+      <li><strong>Touch calibration:</strong> tap the 5 crosshairs. Hold a finger on the screen while it starts to redo this later.</li>
+      <li><strong>Find the adapter:</strong> plug the ELM327 into the OBD port, turn the key ON and turn Bluetooth off on your phone. The CYD scans for 10 seconds and picks the adapter (or lists what it found).</li>
+      <li><strong>Connect:</strong> the first protocol search can take up to 30 seconds. Then the CYD reads the VIN and shows the gauges.</li>
+    </ol>
+  </section>
+
+  <section class="card">
+    <h2>Screens</h2>
+    <ul>
+      <li><strong>GAUGES:</strong> RPM, MPH, coolant, intake air, battery, load, throttle, fuel trims. Tap the top half for night brightness.</li>
+      <li><strong>MORE:</strong> bank 2 trims, transmission temp, timing, MAF, manifold pressure, fuel level.</li>
+      <li><strong>CODES:</strong> check engine light, stored and pending codes with descriptions, clear codes (asks first).</li>
+      <li><strong>LINK:</strong> detected vehicle and VIN, adapter, protocol, readings per second, reconnect, new adapter, touch calibration.</li>
+    </ul>
+  </section>
+
+  <p class="foot">Source, releases and issues: <a href="https://github.com/Grey-Lancaster/OBD2-2006-Hummer" target="_blank" rel="noopener">github.com/Grey-Lancaster/OBD2-2006-Hummer</a></p>
+</main>
+<script>
+  // The dropdown points the install button at that board's manifest.
+  const sel = document.getElementById('board');
+  const btn = document.getElementById('install');
+  try {
+    const saved = localStorage.getItem('cydobd-board');
+    if (saved && [...sel.options].some(o => o.value === saved)) sel.value = saved;
+  } catch (e) {}
+  btn.setAttribute('manifest', sel.value);
+  sel.addEventListener('change', () => {
+    btn.setAttribute('manifest', sel.value);
+    try { localStorage.setItem('cydobd-board', sel.value); } catch (e) {}
+  });
+</script>
+</body>
+</html>
