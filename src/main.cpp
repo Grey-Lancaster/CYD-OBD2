@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5.4"
+#define FW_VERSION "0.5.5"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -1916,6 +1916,86 @@ static String drivesText(unsigned n) {
   return String(n) + (n == 1 ? " drive" : " drives");
 }
 
+// ---- drive dates: the CYD has no clock, so dates are added by hand on the web page.
+// Per vehicle, NVS key "dd_<tag>": {drive, day} pairs sorted by drive, day = days since 2000-01-01.
+struct DriveDate {
+  uint16_t drive, day;
+};
+static const int DD_MAX = 120;
+static DriveDate ddBuf[DD_MAX];
+
+static int ddLoad(const String &tag, DriveDate *out) {
+  String key = "dd_" + tag;
+  size_t len = prefs.getBytesLength(key.c_str());
+  if (len == 0 || len % sizeof(DriveDate) || len > sizeof(DriveDate) * DD_MAX) return 0;
+  prefs.getBytes(key.c_str(), out, len);
+  return len / sizeof(DriveDate);
+}
+
+static void ddSave(const String &tag, const DriveDate *dd, int n) {
+  String key = "dd_" + tag;
+  if (n == 0) prefs.remove(key.c_str());
+  else prefs.putBytes(key.c_str(), dd, n * sizeof(DriveDate));
+}
+
+static int ddFind(const DriveDate *dd, int n, unsigned drive) {
+  for (int i = 0; i < n; i++)
+    if (dd[i].drive == drive) return dd[i].day;
+  return -1;
+}
+
+// Gregorian date <-> days since 2000-01-01 (H. Hinnant's algorithms)
+static long daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const long era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (long)doe - 719468 - 10957;
+}
+
+static void civilFromDays(long z, int &y, unsigned &m, unsigned &d) {
+  z += 719468 + 10957;
+  const long era = (z >= 0 ? z : z - 146096) / 146097;
+  const unsigned doe = (unsigned)(z - era * 146097);
+  const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const unsigned mp = (5 * doy + 2) / 153;
+  d = doy - (153 * mp + 2) / 5 + 1;
+  m = mp < 10 ? mp + 3 : mp - 9;
+  y = (int)(yoe + era * 400) + (m <= 2);
+}
+
+static String isoDate(int day) {
+  int y;
+  unsigned m, d;
+  civilFromDays(day, y, m, d);
+  char b[12];
+  snprintf(b, sizeof(b), "%04d-%02u-%02u", y, m, d);
+  return b;
+}
+
+static String niceDate(int day) {
+  static const char *MON[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  int y;
+  unsigned m, d;
+  civilFromDays(day, y, m, d);
+  return String(MON[m - 1]) + " " + d + ", " + y;
+}
+
+// "#3" or "#3, Dec 1, 2026"
+static String driveRef(unsigned drive, const DriveDate *dd, int n) {
+  int day = ddFind(dd, n, drive);
+  return String("#") + drive + (day >= 0 ? ", " + niceDate(day) : String(""));
+}
+
+static bool validTag(const String &t) {
+  if (t.length() == 0 || t.length() > 8) return false;
+  for (unsigned i = 0; i < t.length(); i++)
+    if (!isalnum((unsigned char)t[i])) return false;
+  return true;
+}
+
 static void handleRoot() {
   String h;
   h.reserve(8000);
@@ -1928,7 +2008,7 @@ static void handleRoot() {
          ".card{background:var(--card);border:1px solid var(--ed);border-radius:10px;padding:16px;margin:14px 0;overflow-x:auto}"
          ".mu{color:var(--mu)}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--ed);vertical-align:top}"
          "th{color:var(--mu);font-weight:600}.code{font-weight:700;white-space:nowrap}.st{color:var(--bad)}.pe{color:var(--warn)}.cl{color:var(--mu)}"
-         "a{color:var(--ac)}.ff{font-size:.88rem;color:var(--mu)}</style></head><body><main>");
+         "a{color:var(--ac)}.ff{font-size:.88rem;color:var(--mu)}.dd{margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}.dd select,.dd input,.dd button{font:inherit;padding:5px 8px;border:1px solid var(--ed);border-radius:6px;background:var(--bg);color:var(--tx)}.dd button{background:var(--ac);color:#fff;border-color:var(--ac);cursor:pointer}</style></head><body><main>");
   h += F("<h1>CYD-OBD2</h1><p class='mu'>Saved trouble code history. Firmware v" FW_VERSION " &middot; <a href='/update'>Firmware update</a> &middot; <a href='/api/history'>JSON</a></p>");
 
   String tags[8];
@@ -1936,6 +2016,8 @@ static void handleRoot() {
   if (nv == 0) h += F("<div class='card'>No codes recorded yet. Codes are saved each time the CYD reads them in the vehicle.</div>");
   for (int v = 0; v < nv; v++) {
     String key = "dv_" + tags[v];
+    unsigned nDrives = prefs.getUShort(key.c_str(), 0);
+    int nd = ddLoad(tags[v], ddBuf);
     h += "<div class='card'><h2>" + htmlEscape(vehicleName(tags[v].c_str())) + "</h2><p class='mu'>" + vehIdText(tags[v]) +
          " &middot; " + drivesText(prefs.getUShort(key.c_str(), 0)) + " so far</p>";
     h += F("<table><tr><th>Code</th><th>Description</th><th>Status</th><th>Seen</th></tr>");
@@ -1943,17 +2025,30 @@ static void handleRoot() {
       const HistEntry &e = hist[i];
       if (tags[v] != e.veh) continue;
       const char *cls = (e.flags & (HF_CLEARED | HF_GONE)) ? "cl" : (e.flags & HF_STORED) ? "st" : "pe";
-      String status = (e.flags & HF_CLEARED) ? String("Cleared (drive ") + e.clearedDrive + ")"
-                      : (e.flags & HF_GONE)  ? String("Gone (drive ") + e.clearedDrive + ")"
+      String status = (e.flags & HF_CLEARED) ? "Cleared (drive " + driveRef(e.clearedDrive, ddBuf, nd) + ")"
+                      : (e.flags & HF_GONE)  ? "Gone (drive " + driveRef(e.clearedDrive, ddBuf, nd) + ")"
                       : (e.flags & HF_STORED) ? String("Stored") : String("Pending");
       h += String("<tr><td class='code ") + cls + "'>" + e.code + "</td><td>" + htmlEscape(dtcFullDescription(e.code));
       if (e.ff.valid)
         h += String("<div class='ff'>Freeze frame: ") + e.ff.rpm + " rpm, " + e.ff.mph + " mph, coolant " + e.ff.coolF +
              " F, intake " + e.ff.iatF + " F, load " + e.ff.load + "%, trims " + e.ff.stft + "/" + e.ff.ltft + "%</div>";
       h += String("</td><td class='") + cls + "'>" + status + "</td><td>" + e.drives + (e.drives == 1 ? " drive" : " drives") +
-           "<div class='ff'>first #" + e.firstDrive + ", last #" + e.lastDrive + "</div></td></tr>";
+           "<div class='ff'>first " + driveRef(e.firstDrive, ddBuf, nd) + "<br>last " + driveRef(e.lastDrive, ddBuf, nd) +
+           "</div></td></tr>";
     }
-    h += F("</table></div>");
+    h += F("</table>");
+    if (nDrives) {
+      h += "<form class='dd' method='post' action='/drivedate'><input type='hidden' name='v' value='" + tags[v] +
+           "'><span>Date a drive:</span><select name='n'>";
+      for (unsigned k = nDrives; k >= 1 && k + 200 > nDrives; k--) {  // newest first, the last 200 at most
+        int day = ddFind(ddBuf, nd, k);
+        h += String("<option value='") + k + "'" + (day >= 0 ? " data-d='" + isoDate(day) + "'" : String("")) + ">#" + k +
+             (day >= 0 ? " (" + niceDate(day) + ")" : String(" (no date)")) + "</option>";
+      }
+      h += F("</select><input type='date' name='d'><button type='submit'>Save</button>"
+             "<span class='mu ff'>Empty date removes it.</span></form>");
+    }
+    h += F("</div>");
   }
   h += F("<div class='card'><h2>Display</h2><form method='post' action='/settings'>"
          "<label><input type='checkbox' name='inv' value='1'");
@@ -1963,8 +2058,49 @@ static void handleRoot() {
   if (flipped) h += F(" checked");
   h += F("> Rotate 180&deg; <span class='mu'>(USB on the left; touch follows)</span></label><br>"
          "<button type='submit' style='margin-top:10px;padding:6px 16px'>Save</button></form></div>");
+  // Date field follows the chosen drive (its saved date, or empty).
+  h += F("<script>document.querySelectorAll('form.dd').forEach(f=>{const s=f.n,d=f.d;"
+         "const u=()=>{d.value=s.selectedOptions[0].dataset.d||''};s.onchange=u;u();});</script>");
   h += F("</main></body></html>");
   web.send(200, "text/html", h);
+}
+
+static void handleDriveDate() {
+  String tag = web.arg("v");
+  long n = web.arg("n").toInt();
+  String d = web.arg("d");
+  String key = "dv_" + tag;
+  if (!validTag(tag) || n < 1 || n > prefs.getUShort(key.c_str(), 0)) {
+    web.send(400, "text/plain", "Unknown vehicle or drive");
+    return;
+  }
+  int day = -1;
+  if (d.length()) {
+    int y = d.substring(0, 4).toInt(), m = d.substring(5, 7).toInt(), dd = d.substring(8, 10).toInt();
+    if (d.length() != 10 || y < 2000 || y > 2150 || m < 1 || m > 12 || dd < 1 || dd > 31) {
+      web.send(400, "text/plain", "Bad date");
+      return;
+    }
+    day = daysFromCivil(y, m, dd);
+  }
+  int cnt = ddLoad(tag, ddBuf), j = 0;
+  for (int i = 0; i < cnt; i++)
+    if (ddBuf[i].drive != n) ddBuf[j++] = ddBuf[i];
+  cnt = j;
+  if (day >= 0) {
+    if (cnt >= DD_MAX) {  // full: drop the oldest drive
+      memmove(ddBuf, ddBuf + 1, (cnt - 1) * sizeof(DriveDate));
+      cnt--;
+    }
+    int at = cnt;
+    while (at > 0 && ddBuf[at - 1].drive > n) at--;
+    memmove(ddBuf + at + 1, ddBuf + at, (cnt - at) * sizeof(DriveDate));
+    ddBuf[at] = {(uint16_t)n, (uint16_t)day};
+    cnt++;
+  }
+  ddSave(tag, ddBuf, cnt);
+  web.sendHeader("Location", "/");
+  web.send(303);
 }
 
 static void drawHome();
@@ -1991,6 +2127,11 @@ static void handleJson() {
          ",\"gone\":" + ((e.flags & HF_GONE) ? "true" : "false") +
          ((e.flags & (HF_CLEARED | HF_GONE)) ? String(",\"endedDrive\":") + e.clearedDrive : String("")) +
          ",\"firstDrive\":" + e.firstDrive + ",\"lastDrive\":" + e.lastDrive + ",\"drives\":" + e.drives;
+    int nd = ddLoad(e.veh, ddBuf), day;
+    if ((day = ddFind(ddBuf, nd, e.firstDrive)) >= 0) j += ",\"firstDate\":\"" + isoDate(day) + "\"";
+    if ((day = ddFind(ddBuf, nd, e.lastDrive)) >= 0) j += ",\"lastDate\":\"" + isoDate(day) + "\"";
+    if ((e.flags & (HF_CLEARED | HF_GONE)) && (day = ddFind(ddBuf, nd, e.clearedDrive)) >= 0)
+      j += ",\"endedDate\":\"" + isoDate(day) + "\"";
     if (e.ff.valid)
       j += String(",\"freezeFrame\":{\"rpm\":") + e.ff.rpm + ",\"mph\":" + e.ff.mph + ",\"coolantF\":" + e.ff.coolF +
            ",\"intakeF\":" + e.ff.iatF + ",\"load\":" + e.ff.load + ",\"stft\":" + e.ff.stft + ",\"ltft\":" + e.ff.ltft + "}";
@@ -2052,6 +2193,7 @@ static void homeStartServices() {
   web.on("/", handleRoot);
   web.on("/api/history", handleJson);
   web.on("/settings", HTTP_POST, handleSettings);
+  web.on("/drivedate", HTTP_POST, handleDriveDate);
   ElegantOTA.begin(&web);
   ElegantOTA.onStart([]() {
     homeOtaRunning = true;
