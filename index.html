@@ -1,6 +1,14 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <!-- Google tag (gtag.js) -->
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-6Q3D847BLD"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', 'G-6Q3D847BLD');
+  </script>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="Web installer for CYD-OBD: OBD-II gauges and trouble codes on an ESP32 Cheap Yellow Display with a Bluetooth ELM327 adapter.">
@@ -134,6 +142,10 @@
   sel.addEventListener('change', () => {
     btn.setAttribute('manifest', sel.value);
     try { localStorage.setItem('cydobd-board', sel.value); } catch (e) {}
+  });
+  // Analytics: which board people install (the click on the Install button).
+  btn.addEventListener('click', () => {
+    if (typeof gtag === 'function') gtag('event', 'install_click', { board: sel.value });
   });
 </script>
 </body>
