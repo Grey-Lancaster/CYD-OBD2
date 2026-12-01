@@ -127,9 +127,44 @@ static const DtcText DTC_TEXT[] = {
   {"P2138", "Pedal sensor D/E mismatch"},
 };
 
-static String dtcDescription(const char *code) {
-  for (const DtcText &t : DTC_TEXT)
-    if (strcmp(t.code, code) == 0) return t.text;
+// Common network (U) codes; the generated table only has P codes.
+static const DtcText DTC_U_TEXT[] = {
+  {"U0001", "High speed CAN bus"},
+  {"U0073", "Control module comms bus off"},
+  {"U0100", "Lost communication with ECM/PCM"},
+  {"U0101", "Lost communication with TCM"},
+  {"U0121", "Lost communication with ABS module"},
+  {"U0140", "Lost communication with body module"},
+  {"U0151", "Lost communication with airbag module"},
+  {"U0155", "Lost communication with instrument cluster"},
+  {"U1000", "Class 2 / network communication (GM)"},
+};
+
+#include "dtc_db.h"
+
+// Full SAE description from the generated table, or nullptr.
+static const char *dtcDbLookup(const char *code) {
+  if (code[0] != 'P' || strlen(code) != 5) return nullptr;
+  char *end;
+  long key = strtol(code + 1, &end, 16);
+  if (*end) return nullptr;
+  int lo = 0, hi = DTC_DB_COUNT - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    if (DTC_DB_KEYS[mid] == key) return DTC_DB_TEXT[mid];
+    if (DTC_DB_KEYS[mid] < key) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return nullptr;
+}
+
+static const char *dtcListLookup(const DtcText *list, size_t n, const char *code) {
+  for (size_t i = 0; i < n; i++)
+    if (strcmp(list[i].code, code) == 0) return list[i].text;
+  return nullptr;
+}
+
+static String dtcCategory(const char *code) {
   switch (code[0]) {
     case 'P':
       if (code[1] == '1' || code[1] == '3') return "Manufacturer-specific code";
@@ -139,4 +174,22 @@ static String dtcDescription(const char *code) {
     case 'U': return "Network / module comms code";
   }
   return "";
+}
+
+#define DTC_N(a) (sizeof(a) / sizeof(a[0]))
+
+// Short text for one-line list rows: the hand-written short name when there is one.
+static String dtcDescription(const char *code) {
+  const char *t = dtcListLookup(DTC_TEXT, DTC_N(DTC_TEXT), code);
+  if (!t) t = dtcDbLookup(code);
+  if (!t) t = dtcListLookup(DTC_U_TEXT, DTC_N(DTC_U_TEXT), code);
+  return t ? String(t) : dtcCategory(code);
+}
+
+// Full text for the detail view: the SAE wording when the table has it.
+static String dtcFullDescription(const char *code) {
+  const char *t = dtcDbLookup(code);
+  if (!t) t = dtcListLookup(DTC_TEXT, DTC_N(DTC_TEXT), code);
+  if (!t) t = dtcListLookup(DTC_U_TEXT, DTC_N(DTC_U_TEXT), code);
+  return t ? String(t) : dtcCategory(code);
 }

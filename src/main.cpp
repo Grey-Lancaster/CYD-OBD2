@@ -26,7 +26,7 @@
 #include <Preferences.h>
 #include "dtc_text.h"
 
-#define FW_VERSION "0.3"
+#define FW_VERSION "0.4"
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
 #define XPT2046_IRQ 36
@@ -70,17 +70,19 @@ static Page page = PG_GAUGES;
 
 // ------------------------------------------------------------------ vehicle profiles
 struct Profile {
+  const char *id;     // short tag for saved history when the VIN is unknown
   const char *name;
   uint8_t banks;      // 1 = inline engine (no bank 2 trims to ask for)
   bool gmTransTemp;   // GM CAN trucks: transmission temp via Mode 22 from the TCM
 };
-static const Profile PROF_H3 = {"Hummer H3", 1, false};
-static const Profile PROF_SILVERADO = {"Silverado", 2, true};
-static const Profile PROF_GENERIC = {"Vehicle", 2, false};
+static const Profile PROF_H3 = {"H3", "Hummer H3", 1, false};
+static const Profile PROF_SILVERADO = {"SILV", "Silverado", 2, true};
+static const Profile PROF_GENERIC = {"GEN", "Vehicle", 2, false};
 static const Profile *profile = &PROF_GENERIC;
 static String vin;          // empty if the vehicle did not report one
 static int vinYear = 0;
 static String detectedBy;   // "VIN" or "protocol"
+static int codeAlert = 0;   // last code read: 0 none, 1 pending only, 2 stored codes
 
 static uint8_t adapterMac[6];
 static bool haveAdapter = false;
@@ -558,7 +560,10 @@ static void drawTabs() {
     const Btn &b = TABS[i];
     tft.fillRect(b.x + 1, b.y, b.w - 2, b.h - 2, sel ? C_ACCENT : C_PANEL);
     tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(sel ? TFT_BLACK : C_LABEL, sel ? C_ACCENT : C_PANEL);
+    // the CODES tab turns red (stored codes) or amber (pending only) when there are codes
+    uint16_t fg = sel ? TFT_BLACK : C_LABEL;
+    if (i == PG_CODES && codeAlert) fg = codeAlert == 2 ? C_BAD : C_WARN;
+    tft.setTextColor(fg, sel ? C_ACCENT : C_PANEL);
     tft.drawString(TAB_NAMES[i], b.x + b.w / 2, b.h / 2 - 1, 2);
   }
   tft.drawFastHLine(0, TAB_H - 1, W, C_EDGE);
@@ -764,13 +769,136 @@ static bool codesRead = false;
 static bool codesError = false;
 static int milState = -1;  // -1 unknown, 0 off, 1 on
 static int milCount = 0;
-static bool confirmClear = false;
 static String codesNote;
 
-static const Btn BTN_READ = {4, 200, 152, 36};
-static const Btn BTN_CLEAR = {164, 200, 152, 36};
+// CODES page views
+enum CodesView { CV_CURRENT, CV_HISTORY, CV_DETAIL, CV_CONFIRM_CLEAR, CV_CONFIRM_ERASE };
+static CodesView codesView = CV_CURRENT;
+static CodesView detailBack = CV_CURRENT;  // where BACK goes from the detail view
+static char detailCode[6];
+static int histPage = 0;
+
+// Tappable code rows of the list currently on screen
+static const int ROW_H = 21;
+static const int MAX_ROWS = 8;
+static char rowCode[MAX_ROWS][6];
+static int rowTop[MAX_ROWS];
+static int rowCount = 0;
+
+// Three buttons along the bottom (CODES and LINK pages), and the two-button confirm row
+static const Btn B3[3] = {{4, 200, 100, 36}, {110, 200, 100, 36}, {216, 200, 100, 36}};
 static const Btn BTN_CANCEL = {4, 200, 152, 36};
 static const Btn BTN_CONFIRM = {164, 200, 152, 36};
+
+// ------------------------------------------------------------------ saved code history
+// Kept in NVS (survives power-off). One entry per vehicle + code. There is no clock, so
+// times are "drives": a drive is one power-up during which the vehicle answered.
+struct FreezeFrame {
+  uint8_t valid;
+  uint8_t mph;
+  uint8_t load;
+  int8_t stft, ltft;
+  uint16_t rpm;
+  int16_t coolF, iatF;
+};
+
+struct HistEntry {
+  char code[6];
+  char veh[9];            // last 8 VIN characters, or the profile id
+  uint8_t flags;          // HF_* below
+  uint16_t firstDrive, lastDrive, drives, clearedDrive;
+  FreezeFrame ff;
+};
+static const uint8_t HF_STORED = 1, HF_PENDING = 2, HF_CLEARED = 4;
+static const int HIST_MAX = 40;
+static const uint8_t HIST_VERSION = 1;
+static HistEntry hist[HIST_MAX];
+static int histCount = 0;
+static String vehTag;
+static uint16_t currentDrive = 0;
+static String driveCountedFor;  // vehicle whose drive counter was bumped this power-up
+
+static void histLoad() {
+  histCount = 0;
+  if (prefs.getUChar("histv", 0) != HIST_VERSION) return;
+  size_t len = prefs.getBytesLength("hist");
+  if (len == 0 || len % sizeof(HistEntry) || len > sizeof(hist)) return;
+  prefs.getBytes("hist", hist, len);
+  histCount = len / sizeof(HistEntry);
+}
+
+static void histSave() {
+  prefs.putUChar("histv", HIST_VERSION);
+  if (histCount == 0) prefs.remove("hist");
+  else prefs.putBytes("hist", hist, histCount * sizeof(HistEntry));
+}
+
+static HistEntry *histFind(const char *code) {
+  for (int i = 0; i < histCount; i++)
+    if (vehTag == hist[i].veh && strcmp(hist[i].code, code) == 0) return &hist[i];
+  return nullptr;
+}
+
+// Count this power-up as a new drive for the vehicle (once per power-up).
+static void histStartDrive() {
+  vehTag = vin.length() == 17 ? vin.substring(9) : String(profile->id);
+  if (driveCountedFor == vehTag) return;
+  String key = "dv_" + vehTag;
+  currentDrive = prefs.getUShort(key.c_str(), 0) + 1;
+  prefs.putUShort(key.c_str(), currentDrive);
+  driveCountedFor = vehTag;
+  Serial.printf("Vehicle %s, drive %u\n", vehTag.c_str(), currentDrive);
+}
+
+static void histRecord(const char *code, bool pending, const FreezeFrame *ff) {
+  HistEntry *e = histFind(code);
+  if (!e) {
+    if (histCount >= HIST_MAX) {  // full: drop the entry seen longest ago
+      int old = 0;
+      for (int i = 1; i < histCount; i++)
+        if (hist[i].lastDrive < hist[old].lastDrive) old = i;
+      hist[old] = hist[--histCount];
+    }
+    e = &hist[histCount++];
+    memset(e, 0, sizeof(*e));
+    strlcpy(e->code, code, sizeof(e->code));
+    strlcpy(e->veh, vehTag.c_str(), sizeof(e->veh));
+    e->firstDrive = currentDrive;
+  }
+  if (e->lastDrive != currentDrive || e->drives == 0) e->drives++;
+  e->lastDrive = currentDrive;
+  e->flags = (e->flags & ~HF_CLEARED) | (pending ? HF_PENDING : HF_STORED);
+  if (ff && ff->valid) e->ff = *ff;
+}
+
+static void histMarkCleared() {
+  for (int i = 0; i < histCount; i++)
+    if (vehTag == hist[i].veh) {
+      hist[i].flags |= HF_CLEARED;
+      hist[i].clearedDrive = currentDrive;
+    }
+  histSave();
+}
+
+static void histEraseVehicle() {
+  int n = 0;
+  for (int i = 0; i < histCount; i++)
+    if (vehTag != hist[i].veh) hist[n++] = hist[i];
+  histCount = n;
+  histSave();
+}
+
+// This vehicle's entries, most recently seen first.
+static int histList(int *idx, int max) {
+  int n = 0;
+  for (int i = 0; i < histCount && n < max; i++)
+    if (vehTag == hist[i].veh) idx[n++] = i;
+  for (int a = 1; a < n; a++)
+    for (int b = a; b > 0 && hist[idx[b]].lastDrive > hist[idx[b - 1]].lastDrive; b--) {
+      int t = idx[b]; idx[b] = idx[b - 1]; idx[b - 1] = t;
+    }
+  return n;
+}
 
 static int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -791,11 +919,16 @@ static int hexToBytes(const String &s, uint8_t *out, int maxOut) {
   return n;
 }
 
+// Two DTC bytes -> "P0133"
+static void dtcFromBytes(uint8_t a, uint8_t b, char code[6]) {
+  static const char TYPE[4] = {'P', 'C', 'B', 'U'};
+  snprintf(code, 6, "%c%d%X%02X", TYPE[a >> 6], (a >> 4) & 3, a & 0x0F, b);
+}
+
 static void addDtc(uint8_t a, uint8_t b, bool pending) {
   if (a == 0 && b == 0) return;  // padding
-  static const char TYPE[4] = {'P', 'C', 'B', 'U'};
   char code[6];
-  snprintf(code, sizeof(code), "%c%d%X%02X", TYPE[a >> 6], (a >> 4) & 3, a & 0x0F, b);
+  dtcFromBytes(a, b, code);
   for (int i = 0; i < dtcCount; i++)
     if (strcmp(dtcs[i].code, code) == 0) return;  // already listed (stored beats pending)
   if (dtcCount >= (int)(sizeof(dtcs) / sizeof(dtcs[0]))) return;
@@ -949,11 +1082,59 @@ static void detectVehicle(char protocolChar) {
 
 static void drawCodesPage();
 
-static void readCodes() {
-  tft.fillRect(0, TAB_H, W, 170, C_BG);
-  tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(C_ACCENT, C_BG);
-  tft.drawString("Reading codes...", W / 2, 110, 4);
+// Freeze frame: the snapshot the engine computer saved when a code set (Mode 02, frame 0).
+// Reply "42 <pid> 00 <data...>". Returns false if the vehicle has no frame or no answer.
+static bool ffQuery(uint8_t pid, uint8_t *data, int need) {
+  char cmd[8];
+  snprintf(cmd, sizeof(cmd), "02%02X00", pid);
+  if (elm.sendCommand_Blocking(cmd) != ELM_SUCCESS) return false;
+  String all(elm.payload);
+  int st = 0;
+  while (st <= (int)all.length()) {
+    int e = all.indexOf('\r', st);
+    if (e < 0) e = all.length();
+    String line = all.substring(st, e);
+    st = e + 1;
+    line.trim();
+    uint8_t b[16];
+    int n = hexToBytes(line, b, sizeof(b));
+    if (n >= 3 + need && b[0] == 0x42 && b[1] == pid) {
+      memcpy(data, b + 3, need);
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reads the freeze frame. Sets ffCode to the code that caused it ("" if none).
+static bool readFreezeFrame(FreezeFrame &ff, char ffCode[6]) {
+  memset(&ff, 0, sizeof(ff));
+  ffCode[0] = 0;
+  uint8_t d[2];
+  if (!ffQuery(0x02, d, 2) || (d[0] == 0 && d[1] == 0)) return false;
+  dtcFromBytes(d[0], d[1], ffCode);
+  if (ffQuery(0x0C, d, 2)) ff.rpm = ((d[0] << 8) | d[1]) / 4;
+  if (ffQuery(0x0D, d, 1)) ff.mph = lroundf(d[0] * 0.621371f);
+  if (ffQuery(0x05, d, 1)) ff.coolF = lroundf(cToF(d[0] - 40));
+  if (ffQuery(0x0F, d, 1)) ff.iatF = lroundf(cToF(d[0] - 40));
+  if (ffQuery(0x04, d, 1)) ff.load = d[0] * 100 / 255;
+  if (ffQuery(0x06, d, 1)) ff.stft = (d[0] - 128) * 100 / 128;
+  if (ffQuery(0x07, d, 1)) ff.ltft = (d[0] - 128) * 100 / 128;
+  ff.valid = 1;
+  Serial.printf("Freeze frame for %s: %u rpm, %u mph, %d F\n", ffCode, ff.rpm, ff.mph, ff.coolF);
+  return true;
+}
+
+// Ask the vehicle for its codes and record them in the saved history.
+// show = draw the "Reading" message and the result (CODES page); false when it runs by
+// itself after connecting.
+static void readCodes(bool show = true) {
+  if (show) {
+    tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_ACCENT, C_BG);
+    tft.drawString("Reading codes...", W / 2, 110, 4);
+  }
   finishPending();
 
   dtcCount = 0;
@@ -997,8 +1178,23 @@ static void readCodes() {
     if (s == ELM_SUCCESS) parseDtcReply(elm.payload, 0x47, true);
     if (codesError) codesNote = "The adapter did not answer properly. Try again.";
   }
+
+  if (!codesError) {
+    bool anyStored = false;
+    for (int i = 0; i < dtcCount; i++) anyStored |= !dtcs[i].pending;
+    FreezeFrame ff;
+    char ffCode[6] = "";
+    bool haveFf = anyStored && readFreezeFrame(ff, ffCode);
+    for (int i = 0; i < dtcCount; i++)
+      histRecord(dtcs[i].code, dtcs[i].pending, (haveFf && strcmp(ffCode, dtcs[i].code) == 0) ? &ff : nullptr);
+    if (dtcCount) histSave();
+    codeAlert = anyStored ? 2 : (dtcCount ? 1 : 0);
+  }
   codesRead = true;
-  drawCodesPage();
+  if (show) {
+    codesView = CV_CURRENT;
+    drawCodesPage();
+  }
 }
 
 static void clearCodes() {
@@ -1008,11 +1204,12 @@ static void clearCodes() {
   tft.drawString("Clearing codes...", W / 2, 110, 4);
   finishPending();
   bool ok = elm.resetDTC();
-  confirmClear = false;
+  codesView = CV_CURRENT;
   if (ok) {
+    histMarkCleared();  // the history keeps them, marked as cleared
     delay(500);
-    readCodes();  // show what is left
-    codesNote = "Codes cleared.";
+    readCodes();        // show what is left
+    codesNote = "Codes cleared. History keeps a record.";
   } else {
     codesRead = true;
     codesError = true;
@@ -1021,23 +1218,71 @@ static void clearCodes() {
   drawCodesPage();
 }
 
-static void drawCodesPage() {
-  tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
-  if (confirmClear) {
-    tft.setTextDatum(TC_DATUM);
-    tft.setTextColor(C_WARN, C_BG);
-    tft.drawString("Clear all trouble codes?", W / 2, 40, 4);
-    tft.setTextColor(C_TEXT, C_BG);
-    tft.drawString("Turns off the check engine light and", W / 2, 82, 2);
-    tft.drawString("resets the emissions readiness monitors", W / 2, 100, 2);
-    tft.drawString("(the truck re-learns them while driving).", W / 2, 118, 2);
-    tft.setTextColor(C_WARN, C_BG);
-    tft.drawString("Engine OFF, key ON.", W / 2, 150, 2);
-    drawButton(BTN_CANCEL, "CANCEL", C_LABEL);
-    drawButton(BTN_CONFIRM, "CLEAR CODES", C_BAD);
-    return;
-  }
+static bool codeIsCurrent(const char *code, bool *pending = nullptr) {
+  for (int i = 0; i < dtcCount; i++)
+    if (strcmp(dtcs[i].code, code) == 0) {
+      if (pending) *pending = dtcs[i].pending;
+      return true;
+    }
+  return false;
+}
 
+// Word-wrapped text; returns the y below the last line.
+static int drawWrapped(const String &text, int x, int y, int maxW, int font, int lineH, int maxLines) {
+  String line, word;
+  int lines = 0;
+  for (unsigned i = 0; i <= text.length() && lines < maxLines; i++) {
+    char c = i < text.length() ? text[i] : ' ';
+    if (c != ' ') {
+      word += c;
+      continue;
+    }
+    if (!word.length()) continue;
+    String tryLine = line.length() ? line + " " + word : word;
+    if (tft.textWidth(tryLine, font) <= maxW || !line.length()) {
+      line = tryLine;
+    } else {
+      bool last = lines == maxLines - 1;
+      drawFit(last ? line + " " + word : line, x, y, font, maxW);
+      y += lineH;
+      lines++;
+      line = word;
+      if (last) line = "";
+    }
+    word = "";
+  }
+  if (line.length() && lines < maxLines) {
+    drawFit(line, x, y, font, maxW);
+    y += lineH;
+  }
+  return y;
+}
+
+static void addRow(const char *code, int y) {
+  if (rowCount >= MAX_ROWS) return;
+  strlcpy(rowCode[rowCount], code, 6);
+  rowTop[rowCount] = y;
+  rowCount++;
+}
+
+// One list row: code, description, optional note on the right.
+static void drawCodeRow(const char *code, uint16_t codeColor, String desc, const String &right, int y) {
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(codeColor, C_BG);
+  tft.drawString(code, 8, y, 2);
+  int rightW = right.length() ? tft.textWidth(right, 2) + 8 : 0;
+  tft.setTextColor(C_TEXT, C_BG);
+  drawFit(desc, 62, y, 2, W - 70 - rightW);
+  if (rightW) {
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString(right, W - 8, y, 2);
+  }
+  tft.drawFastHLine(8, y + ROW_H - 3, W - 16, C_PANEL);
+  addRow(code, y);
+}
+
+static void drawCodesCurrent() {
   int y = TAB_H + 6;
   tft.setTextDatum(TL_DATUM);
   if (!codesRead) {
@@ -1058,35 +1303,224 @@ static void drawCodesPage() {
     tft.setTextColor(C_LABEL, C_BG);
     tft.drawString(String(dtcCount) + (dtcCount == 1 ? " code" : " codes"), W - 8, y, 2);
     tft.setTextDatum(TL_DATUM);
-    y += 24;
+    y += 22;
     if (codesNote.length()) {
       tft.setTextColor(codesError ? C_WARN : C_GOOD, C_BG);
       drawFit(codesNote, 8, y, 2, W - 16);
-      y += 22;
+      y += 20;
     }
     if (dtcCount == 0 && !codesError) {
       tft.setTextColor(C_GOOD, C_BG);
       tft.drawString("No trouble codes", W / 2 - tft.textWidth("No trouble codes", 4) / 2, y + 20, 4);
+    } else if (dtcCount) {
+      tft.setTextColor(C_EDGE, C_BG);
+      tft.drawString("Tap a code for details", 8, y, 1);
+      y += 12;
     }
-    int maxRows = (BTN_READ.y - 4 - y) / 22;
+    int maxRows = min(MAX_ROWS, (B3[0].y - 2 - y) / ROW_H);
     for (int i = 0; i < dtcCount && i < maxRows; i++) {
-      bool last = (i == maxRows - 1) && dtcCount > maxRows;
-      if (last) {
+      if (i == maxRows - 1 && dtcCount > maxRows) {
         tft.setTextColor(C_LABEL, C_BG);
-        tft.drawString(String("+") + (dtcCount - i) + " more (see serial log)", 8, y, 2);
+        tft.drawString(String("+") + (dtcCount - i) + " more: see HISTORY", 8, y, 2);
         break;
       }
-      tft.setTextColor(dtcs[i].pending ? C_WARN : C_BAD, C_BG);
-      tft.drawString(dtcs[i].code, 8, y, 2);
-      tft.setTextColor(C_TEXT, C_BG);
-      String d = dtcDescription(dtcs[i].code);
-      if (dtcs[i].pending) d = "(pending) " + d;
-      drawFit(d, 62, y, 2, W - 70);
-      y += 22;
+      HistEntry *e = histFind(dtcs[i].code);
+      String right = (e && e->ff.valid) ? "FF" : "";
+      drawCodeRow(dtcs[i].code, dtcs[i].pending ? C_WARN : C_BAD,
+                  (dtcs[i].pending ? "(pending) " : "") + dtcDescription(dtcs[i].code), right, y);
+      y += ROW_H;
     }
   }
-  drawButton(BTN_READ, "READ CODES", C_ACCENT);
-  drawButton(BTN_CLEAR, "CLEAR CODES", C_WARN);
+  drawButton(B3[0], "READ", C_ACCENT);
+  drawButton(B3[1], "HISTORY", C_TEXT);
+  drawButton(B3[2], "CLEAR", C_WARN);
+}
+
+static const int HIST_ROWS = 7;
+
+static void drawCodesHistory() {
+  int idx[HIST_MAX];
+  int n = histList(idx, HIST_MAX);
+  int pages = max(1, (n + HIST_ROWS - 1) / HIST_ROWS);
+  if (histPage >= pages) histPage = 0;
+
+  int y = TAB_H + 6;
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_ACCENT, C_BG);
+  String title = String("History: ") + (vinYear ? String(vinYear) + " " : String("")) + profile->name;
+  drawFit(title, 8, y, 2, 200);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString(String("drive ") + currentDrive + (pages > 1 ? String("  ") + (histPage + 1) + "/" + pages : String("")), W - 8, y, 2);
+  y += 22;
+  tft.setTextDatum(TL_DATUM);
+  if (n == 0) {
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString("No codes recorded yet.", 8, y + 20, 2);
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("Codes are saved each time they are read", 8, y + 46, 2);
+    tft.drawString("(automatically after connecting).", 8, y + 64, 2);
+  }
+  for (int r = 0; r < HIST_ROWS && histPage * HIST_ROWS + r < n; r++) {
+    const HistEntry &e = hist[idx[histPage * HIST_ROWS + r]];
+    bool pend;
+    bool now = codeIsCurrent(e.code, &pend);
+    uint16_t c = now ? (pend ? C_WARN : C_BAD) : C_LABEL;
+    String right = String("x") + e.drives + (e.lastDrive == currentDrive ? "" : String(" #") + e.lastDrive);
+    drawCodeRow(e.code, c, dtcDescription(e.code), right, y);
+    y += ROW_H;
+  }
+  drawButton(B3[0], "BACK", C_TEXT);
+  drawButton(B3[1], pages > 1 ? "NEXT PAGE" : "PAGE", pages > 1 ? C_ACCENT : C_EDGE);
+  drawButton(B3[2], "ERASE", n ? C_WARN : C_EDGE);
+}
+
+static void drawCodeDetail() {
+  const char *code = detailCode;
+  bool pend = false;
+  bool now = codeIsCurrent(code, &pend);
+  HistEntry *e = histFind(code);
+
+  int y = TAB_H + 4;
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(now ? (pend ? C_WARN : C_BAD) : C_LABEL, C_BG);
+  tft.drawString(code, 8, y, 4);
+  tft.setTextDatum(TR_DATUM);
+  String status = now ? (pend ? "PENDING now" : "STORED now") : (e && (e->flags & HF_CLEARED) ? "Cleared" : "Not present now");
+  tft.drawString(status, W - 8, y + 5, 2);
+  y += 28;
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_TEXT, C_BG);
+  y = drawWrapped(dtcFullDescription(code), 8, y, W - 16, 2, 16, 3) + 4;
+
+  tft.setTextColor(C_LABEL, C_BG);
+  if (e) {
+    String l1 = String("First seen drive ") + e->firstDrive + ", last drive " + e->lastDrive + " (now " + currentDrive + ")";
+    drawFit(l1, 8, y, 2, W - 16);
+    y += 17;
+    String l2 = String("Seen on ") + e->drives + (e->drives == 1 ? " drive" : " drives");
+    if (e->clearedDrive) l2 += String(", cleared on drive ") + e->clearedDrive;
+    drawFit(l2, 8, y, 2, W - 16);
+    y += 19;
+  }
+
+  if (e && e->ff.valid) {
+    const FreezeFrame &f = e->ff;
+    tft.setTextColor(C_ACCENT, C_BG);
+    tft.drawString("Freeze frame (when the code set):", 8, y, 2);
+    y += 17;
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString(String(f.rpm) + " rpm", 8, y, 2);
+    tft.drawString(String(f.mph) + " mph", 112, y, 2);
+    tft.drawString(String("Coolant ") + f.coolF + " F", 200, y, 2);
+    y += 17;
+    tft.drawString(String("Load ") + f.load + "%", 8, y, 2);
+    tft.drawString(String("Trim ") + (f.stft > 0 ? "+" : "") + f.stft + "/" + (f.ltft > 0 ? "+" : "") + f.ltft, 112, y, 2);
+    tft.drawString(String("Intake ") + f.iatF + " F", 200, y, 2);
+  } else if (y < 180) {
+    tft.setTextColor(C_EDGE, C_BG);
+    tft.drawString("No freeze frame for this code.", 8, y, 2);
+  }
+  drawButton(B3[0], "BACK", C_TEXT);
+}
+
+static void drawConfirm(const char *title, const char *l1, const char *l2, const char *l3, const char *warn, const char *okLabel) {
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextColor(C_WARN, C_BG);
+  tft.drawString(title, W / 2, 40, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString(l1, W / 2, 82, 2);
+  tft.drawString(l2, W / 2, 100, 2);
+  tft.drawString(l3, W / 2, 118, 2);
+  tft.setTextColor(C_WARN, C_BG);
+  tft.drawString(warn, W / 2, 150, 2);
+  drawButton(BTN_CANCEL, "CANCEL", C_LABEL);
+  drawButton(BTN_CONFIRM, okLabel, C_BAD);
+}
+
+static void drawCodesPage() {
+  tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
+  rowCount = 0;
+  switch (codesView) {
+    case CV_CURRENT: drawCodesCurrent(); break;
+    case CV_HISTORY: drawCodesHistory(); break;
+    case CV_DETAIL: drawCodeDetail(); break;
+    case CV_CONFIRM_CLEAR:
+      drawConfirm("Clear all trouble codes?", "Turns off the check engine light and",
+                  "resets the emissions readiness monitors", "(the truck re-learns them while driving).",
+                  "Engine OFF, key ON.", "CLEAR CODES");
+      break;
+    case CV_CONFIRM_ERASE:
+      drawConfirm("Erase code history?", "Deletes the saved history for this", "vehicle on the CYD. Nothing is sent",
+                  "to the truck.", "This cannot be undone.", "ERASE");
+      break;
+  }
+}
+
+static void codesTap(int x, int y) {
+  switch (codesView) {
+    case CV_CURRENT:
+      if (hit(B3[0], x, y)) readCodes();
+      else if (hit(B3[1], x, y)) {
+        codesView = CV_HISTORY;
+        histPage = 0;
+        drawCodesPage();
+      } else if (hit(B3[2], x, y)) {
+        codesView = CV_CONFIRM_CLEAR;
+        drawCodesPage();
+      }
+      break;
+    case CV_HISTORY: {
+      int idx[HIST_MAX];
+      int n = histList(idx, HIST_MAX);
+      if (hit(B3[0], x, y)) {
+        codesView = CV_CURRENT;
+        drawCodesPage();
+      } else if (hit(B3[1], x, y) && n > HIST_ROWS) {
+        histPage++;
+        drawCodesPage();
+      } else if (hit(B3[2], x, y) && n) {
+        codesView = CV_CONFIRM_ERASE;
+        drawCodesPage();
+      }
+      break;
+    }
+    case CV_DETAIL:
+      if (hit(B3[0], x, y)) {
+        codesView = detailBack;
+        drawCodesPage();
+      }
+      return;
+    case CV_CONFIRM_CLEAR:
+      if (hit(BTN_CONFIRM, x, y)) clearCodes();
+      else if (hit(BTN_CANCEL, x, y)) {
+        codesView = CV_CURRENT;
+        drawCodesPage();
+      }
+      return;
+    case CV_CONFIRM_ERASE:
+      if (hit(BTN_CONFIRM, x, y)) {
+        histEraseVehicle();
+        codesView = CV_HISTORY;
+        drawCodesPage();
+      } else if (hit(BTN_CANCEL, x, y)) {
+        codesView = CV_HISTORY;
+        drawCodesPage();
+      }
+      return;
+  }
+  // a tap on a code row opens its details
+  if (codesView == CV_CURRENT || codesView == CV_HISTORY) {
+    for (int i = 0; i < rowCount; i++)
+      if (y >= rowTop[i] - 2 && y < rowTop[i] + ROW_H - 2 && y < B3[0].y) {
+        detailBack = codesView;
+        strlcpy(detailCode, rowCode[i], sizeof(detailCode));
+        codesView = CV_DETAIL;
+        drawCodesPage();
+        return;
+      }
+  }
 }
 
 // ------------------------------------------------------------------ link page
@@ -1309,6 +1743,10 @@ static void tryInit() {
   Serial.printf("ELM %s, protocol %s (%s)\n", elmVersion.c_str(), dpn.c_str(), protoText.c_str());
   showMessage("Talking to the truck", "Reading the VIN...", protoText);
   detectVehicle(pc);
+  histStartDrive();
+  // Check for codes once per connection, so the history builds up without tapping READ.
+  showMessage("Talking to the truck", "Checking for trouble codes...", profile->name);
+  readCodes(false);
   resetPids();
   nextTransAt = 0;
   lastEcuOk = millis();
@@ -1350,7 +1788,7 @@ static void handleTap(int x, int y) {
     if (hit(TABS[i], x, y)) {
       if ((int)page != i) {
         page = (Page)i;
-        confirmClear = false;
+        codesView = CV_CURRENT;
         drawPage();
       }
       return;
@@ -1364,18 +1802,7 @@ static void handleTap(int x, int y) {
       setBacklight();
     }
   } else if (page == PG_CODES) {
-    if (confirmClear) {
-      if (hit(BTN_CONFIRM, x, y)) clearCodes();
-      else if (hit(BTN_CANCEL, x, y)) {
-        confirmClear = false;
-        drawCodesPage();
-      }
-    } else if (hit(BTN_READ, x, y)) {
-      readCodes();
-    } else if (hit(BTN_CLEAR, x, y)) {
-      confirmClear = true;
-      drawCodesPage();
-    }
+    codesTap(x, y);
   } else if (page == PG_LINK) {
     if (hit(BTN_RECONNECT, x, y)) {
       finishPending();
@@ -1422,6 +1849,7 @@ void setup() {
   prefs.begin("cydobd", false);
   dimmed = prefs.getBool("dim", false);
   setBacklight();
+  histLoad();
 
   xptBegin();
   haveAff = prefs.getBytes("aff", touchAff, sizeof(touchAff)) == sizeof(touchAff);

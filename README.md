@@ -17,8 +17,15 @@ OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chev
 |---|---|
 | **GAUGES** | Big RPM (with bar) and MPH, then coolant °F, intake air °F, battery volts, engine load %, throttle %, fuel trims (short/long term, bank 1). Values turn amber or red when out of range. Tap the RPM/speed area to switch between day and night brightness. |
 | **MORE** | Bank 2 fuel trims (V8 only; "n/a" on the H3), transmission temp °F (GM CAN trucks: Mode 22 PID 1940 from the TCM at 7E2, **experimental**), timing advance, MAF g/s, manifold pressure kPa, fuel level %. These are only polled while this page is open. |
-| **CODES** | **READ CODES** shows the check-engine-light status, stored codes (red) and pending codes (amber) with short descriptions. **CLEAR CODES** asks for confirmation first. Clear with the engine off and the key on. |
+| **CODES** | Codes are read automatically each time the CYD connects, and again with **READ**. Shows the check-engine-light status, stored codes (red) and pending codes (amber). The tab label turns red or amber when codes are present. **Tap a code** for its full SAE description, its history and its freeze frame. **HISTORY** lists every code saved for this vehicle. **CLEAR** asks for confirmation first; clear with the engine off and the key on. |
 | **LINK** | Detected vehicle and VIN, adapter name and address, connection status, detected protocol, ELM version, readings per second, battery volts. Buttons: Reconnect, New adapter, Touch calibration. |
+
+### Trouble code details and history
+
+- **Descriptions:** 2,068 SAE generic powertrain codes (P0, P2, P3) are built in, so no internet is needed. They come from [fabiovila/OBDIICodes](https://github.com/fabiovila/OBDIICodes) (MIT License, Copyright (c) 2023 Fabio) via `tools/make_dtc_db.py`, plus short names for common codes and a few network (U) codes. Manufacturer-specific codes (P1xxx, most B/C/U) only get a category.
+- **History survives power-off.** It is stored in the ESP32's NVS, one entry per vehicle and code (up to 40; the oldest is dropped when full). Each entry keeps the first and last drive it was seen on, how many drives, and when codes were cleared. Clearing codes does not delete the history. **ERASE** on the history screen does, after a confirmation.
+- **Drives, not dates:** there is no clock, so a "drive" is one power-up during which the vehicle answered. The counter is kept per vehicle (by VIN, or by profile when the VIN isn't reported).
+- **Freeze frame:** when stored codes are present, the CYD reads the snapshot the engine computer saved when the code set (Mode 02: RPM, MPH, coolant, intake air, load, fuel trims) and keeps it with that code. "FF" in the list marks codes that have one.
 
 The dot at the top right is green when data is arriving, amber when the adapter is connected but the truck isn't answering (key off), and red when Bluetooth is down.
 
