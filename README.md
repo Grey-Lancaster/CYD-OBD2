@@ -1,8 +1,13 @@
 # OBD2-2006-Hummer
 
-OBD-II gauges and trouble-code reader for a **2006 Hummer H3**, running on a 2.8" "Cheap Yellow Display" (ESP32-2432S028, ILI9341) and talking to a **Bluetooth Classic ELM327** adapter.
+OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chevy Silverado**, running on a 2.8" "Cheap Yellow Display" (ESP32-2432S028, ILI9341) and talking to a **Bluetooth Classic ELM327** adapter. The same CYD and dongle move between trucks.
 
-The H3 uses GM's older **SAE J1850 VPW** bus, not CAN. The ELM327 handles that and auto-detects the protocol, so the firmware works on other vehicles too.
+| Truck | Bus | Notes |
+|---|---|---|
+| 2006 Hummer H3 | SAE J1850 VPW (slow, 10.4 kbit/s) | Inline 5: bank 1 only |
+| 2011 Silverado | CAN 11-bit 500k | V8: bank 1 + 2 trims, transmission temp (experimental) |
+
+**Auto-detect:** after connecting, the CYD reads the VIN (Mode 09). `5GT…` is the Hummer, and a GM truck VIN (`1GC`/`1GT`/`2GC`/`3GC`…) on CAN is the Silverado. If the VIN can't be read, J1850 VPW means the H3 and CAN 11-bit means the Silverado. Anything else gets a generic profile. The ELM327 auto-detects the protocol, so other vehicles work too.
 
 > Only the original ESP32 has Bluetooth Classic. ESP32-S3 / C3 boards (e.g. the Freenove 4") cannot connect to a Classic ELM327. They would need a BLE or WiFi adapter.
 
@@ -11,8 +16,9 @@ The H3 uses GM's older **SAE J1850 VPW** bus, not CAN. The ELM327 handles that a
 | Tab | What it shows |
 |---|---|
 | **GAUGES** | Big RPM (with bar) and MPH, then coolant °F, intake air °F, battery volts, engine load %, throttle %, fuel trims (short/long term, bank 1). Values turn amber or red when out of range. Tap the RPM/speed area to switch between day and night brightness. |
+| **MORE** | Bank 2 fuel trims (V8 only; "n/a" on the H3), transmission temp °F (GM CAN trucks: Mode 22 PID 1940 from the TCM at 7E2, **experimental**), timing advance, MAF g/s, manifold pressure kPa, fuel level %. These are only polled while this page is open. |
 | **CODES** | **READ CODES** shows the check-engine-light status, stored codes (red) and pending codes (amber) with short descriptions. **CLEAR CODES** asks for confirmation first. Clear with the engine off and the key on. |
-| **LINK** | Adapter name and address, connection status, detected protocol, ELM version, readings per second, battery volts. Buttons: Reconnect, New adapter, Touch calibration. |
+| **LINK** | Detected vehicle and VIN, adapter name and address, connection status, detected protocol, ELM version, readings per second, battery volts. Buttons: Reconnect, New adapter, Touch calibration. |
 
 The dot at the top right is green when data is arriving, amber when the adapter is connected but the truck isn't answering (key off), and red when Bluetooth is down.
 
@@ -23,7 +29,7 @@ The dot at the top right is green when data is arriving, amber when the adapter 
 3. It pairs using PIN `1234`, or `0000` on the next try. Disconnect the adapter from your phone first: it accepts one connection at a time.
 4. The first protocol search can take up to 30 s.
 
-J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings per second shared between all values. RPM and speed are polled every other request. PIDs the truck doesn't support are skipped and retried once a minute.
+On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings per second shared between all values. The Silverado's CAN bus is much faster; the ELM327 clone is then the limit. RPM and speed are polled every other request. PIDs the truck doesn't support are skipped and retried once a minute.
 
 ## Build / flash
 

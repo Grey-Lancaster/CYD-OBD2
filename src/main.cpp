@@ -2,15 +2,18 @@
   CYD-OBD: OBD-II gauges and trouble codes on a 2.8" CYD (ESP32-2432S028).
 
   Talks to a Bluetooth Classic ELM327 adapter plugged into the vehicle's OBD port.
-  Built for a 2006 Hummer H3 (J1850 VPW), but the ELM327 auto-detects the protocol,
-  so it works on CAN and K-line vehicles too.
+  Built for a 2006 Hummer H3 (J1850 VPW) and a 2011 Chevy Silverado (CAN). The vehicle
+  is detected from its VIN (or, if the VIN can't be read, from the protocol), and the
+  ELM327 auto-detects the protocol, so other vehicles work too with a generic profile.
 
   Pages (tabs at the top):
     GAUGES  RPM, speed, coolant, intake air, battery, load, throttle, fuel trims.
             Tap the RPM / speed area to switch between day and night brightness.
+    MORE    Bank 2 fuel trims (V8), transmission temp (GM CAN trucks, experimental),
+            timing advance, MAF, manifold pressure, fuel level.
     CODES   Read stored + pending trouble codes, check engine light status, clear codes.
-    LINK    Adapter details, protocol, readings per second, reconnect, pick a new
-            adapter, recalibrate touch.
+    LINK    Vehicle, VIN, adapter details, protocol, readings per second, reconnect,
+            pick a new adapter, recalibrate touch.
 
   First start: touch calibration (5 crosshairs), then a Bluetooth scan to pick the
   adapter (remembered). Hold a finger on the screen while it starts to recalibrate.
@@ -23,7 +26,7 @@
 #include <Preferences.h>
 #include "dtc_text.h"
 
-#define FW_VERSION "0.1"
+#define FW_VERSION "0.2"
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
 #define XPT2046_IRQ 36
@@ -61,9 +64,23 @@ Preferences prefs;
 
 // ------------------------------------------------------------------ state
 enum AppState { ST_PICK, ST_CONNECT, ST_INIT, ST_RUN };
-enum Page { PG_GAUGES, PG_CODES, PG_LINK };
+enum Page { PG_GAUGES, PG_MORE, PG_CODES, PG_LINK };
 static AppState state = ST_CONNECT;
 static Page page = PG_GAUGES;
+
+// ------------------------------------------------------------------ vehicle profiles
+struct Profile {
+  const char *name;
+  uint8_t banks;      // 1 = inline engine (no bank 2 trims to ask for)
+  bool gmTransTemp;   // GM CAN trucks: transmission temp via Mode 22 from the TCM
+};
+static const Profile PROF_H3 = {"Hummer H3", 1, false};
+static const Profile PROF_SILVERADO = {"Silverado", 2, true};
+static const Profile PROF_GENERIC = {"Vehicle", 2, false};
+static const Profile *profile = &PROF_GENERIC;
+static String vin;          // empty if the vehicle did not report one
+static int vinYear = 0;
+static String detectedBy;   // "VIN" or "protocol"
 
 static uint8_t adapterMac[6];
 static bool haveAdapter = false;
@@ -332,7 +349,11 @@ static bool getTap(int &x, int &y) {
 }
 
 // ------------------------------------------------------------------ live values
-enum PidId { P_RPM, P_SPD, P_ECT, P_IAT, P_VOLT, P_LOAD, P_TPS, P_STFT, P_LTFT, P_COUNT };
+enum PidId {
+  P_RPM, P_SPD, P_ECT, P_IAT, P_VOLT, P_LOAD, P_TPS, P_STFT, P_LTFT,             // GAUGES page
+  P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_TRANS,                     // MORE page
+  P_COUNT
+};
 
 struct Pid {
   float (*read)();
@@ -357,13 +378,24 @@ static float rdLoad() { return elm.engineLoad(); }
 static float rdTps() { return elm.throttle(); }
 static float rdStft() { return elm.shortTermFuelTrimBank_1(); }
 static float rdLtft() { return elm.longTermFuelTrimBank_1(); }
+static float rdStft2() { return elm.shortTermFuelTrimBank_2(); }
+static float rdLtft2() { return elm.longTermFuelTrimBank_2(); }
+static float rdTiming() { return elm.timingAdvance(); }
+static float rdMaf() { return elm.mafRate(); }
+static float rdMap() { return (float)elm.manifoldPressure(); }
+static float rdFuel() { return elm.fuelLevel(); }
 
+// P_TRANS has no reader: it is a blocking GM-specific request (see readGmTransTemp).
 static Pid pids[P_COUNT] = {
-  {rdRpm, nullptr},   {rdSpd, kphToMph}, {rdEct, cToF},    {rdIat, cToF},    {rdVolt, nullptr},
-  {rdLoad, nullptr},  {rdTps, nullptr},  {rdStft, nullptr}, {rdLtft, nullptr},
+  {rdRpm, nullptr},    {rdSpd, kphToMph},   {rdEct, cToF},       {rdIat, cToF},     {rdVolt, nullptr},
+  {rdLoad, nullptr},   {rdTps, nullptr},    {rdStft, nullptr},   {rdLtft, nullptr},
+  {rdStft2, nullptr},  {rdLtft2, nullptr},  {rdTiming, nullptr}, {rdMaf, nullptr},  {rdMap, nullptr},
+  {rdFuel, nullptr},   {nullptr, nullptr},
 };
 static const PidId COLD[] = {P_ECT, P_VOLT, P_IAT, P_LOAD, P_TPS, P_STFT, P_LTFT};
 static const int N_COLD = sizeof(COLD) / sizeof(COLD[0]);
+static const PidId MORE_LIST[] = {P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_VOLT};
+static const int N_MORE = sizeof(MORE_LIST) / sizeof(MORE_LIST[0]);
 
 static int curPid = -1;  // PID query in flight, or -1
 
@@ -386,6 +418,17 @@ static void resetPids() {
 
 static bool usable(int i) {
   Pid &p = pids[i];
+  if (!p.read) return false;
+  if ((i == P_STFT2 || i == P_LTFT2) && profile->banks < 2) return false;
+  if (p.unsupported && millis() >= p.retryAt) {
+    p.unsupported = false;
+    p.fails = 0;
+  }
+  return !p.unsupported;
+}
+
+static bool usableTrans() {
+  Pid &p = pids[P_TRANS];
   if (p.unsupported && millis() >= p.retryAt) {
     p.unsupported = false;
     p.fails = 0;
@@ -394,9 +437,18 @@ static bool usable(int i) {
 }
 
 // RPM and speed every other query; the slower values take turns in between.
+// On the MORE page only that page's values (plus battery) are asked for.
 static int nextPid() {
   static uint8_t slot = 0;
   static uint8_t cold = 0;
+  static uint8_t more = 0;
+  if (page == PG_MORE) {
+    for (int k = 0; k < N_MORE; k++) {
+      int id = MORE_LIST[more++ % N_MORE];
+      if (usable(id)) return id;
+    }
+    return P_VOLT;
+  }
   for (int guard = 0; guard < 12; guard++) {
     uint8_t s = slot++ % 4;
     if (s == 0 && usable(P_RPM)) return P_RPM;
@@ -412,10 +464,18 @@ static int nextPid() {
 }
 
 static void enterInit();
+static void readGmTransTemp();
+static uint32_t nextTransAt = 0;
 
 // One step of the non-blocking query cycle. Call often.
 static void pollStep() {
   if (millis() < pollPauseUntil) return;
+  // Between normal queries, every 2 s on the MORE page: GM transmission temp (blocking).
+  if (curPid < 0 && page == PG_MORE && profile->gmTransTemp && millis() >= nextTransAt && usableTrans()) {
+    nextTransAt = millis() + 2000;
+    readGmTransTemp();
+    return;
+  }
   if (curPid < 0) curPid = nextPid();
   Pid &p = pids[curPid];
   float v = p.read();
@@ -469,12 +529,13 @@ static void finishPending() {
 }
 
 // ------------------------------------------------------------------ tab bar
-static const Btn TABS[3] = {{0, 0, 96, TAB_H}, {96, 0, 96, TAB_H}, {192, 0, 96, TAB_H}};
-static const char *TAB_NAMES[3] = {"GAUGES", "CODES", "LINK"};
+static const int N_TABS = 4;
+static const Btn TABS[N_TABS] = {{0, 0, 72, TAB_H}, {72, 0, 72, TAB_H}, {144, 0, 72, TAB_H}, {216, 0, 72, TAB_H}};
+static const char *TAB_NAMES[N_TABS] = {"GAUGES", "MORE", "CODES", "LINK"};
 
 static void drawTabs() {
   tft.fillRect(0, 0, W, TAB_H, C_BG);
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < N_TABS; i++) {
     bool sel = (int)page == i;
     const Btn &b = TABS[i];
     tft.fillRect(b.x + 1, b.y, b.w - 2, b.h - 2, sel ? C_ACCENT : C_PANEL);
@@ -511,18 +572,20 @@ static const Tile TILES[6] = {
 };
 static const Btn GAUGE_TOP = {0, TAB_H, W, 90};  // tap: day / night brightness
 
+static void drawTileFrame(const Tile &t) {
+  tft.fillRoundRect(t.x, t.y, TILE_W, TILE_H, 6, C_PANEL);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_LABEL, C_PANEL);
+  tft.drawString(t.label, t.x + 6, t.y + 4, 2);
+}
+
 static void drawGaugesStatic() {
   tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
   tft.setTextDatum(TR_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
   tft.drawString("RPM", 168, 84, 2);
   tft.drawString("MPH", 312, 84, 2);
-  for (const Tile &t : TILES) {
-    tft.fillRoundRect(t.x, t.y, TILE_W, TILE_H, 6, C_PANEL);
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(C_LABEL, C_PANEL);
-    tft.drawString(t.label, t.x + 6, t.y + 4, 2);
-  }
+  for (const Tile &t : TILES) drawTileFrame(t);
   for (Pid &p : pids) p.dirty = true;
 }
 
@@ -553,15 +616,14 @@ static void drawRpmBar() {
   for (int r = 1000; r < 6000; r += 1000) tft.drawFastVLine(x + r * w / 6000, y, h, C_BG);
 }
 
-static void drawTileValue(int i, const String &text, uint16_t color) {
-  const Tile &t = TILES[i];
+static void drawTileValue(const Tile &t, const String &text, uint16_t color) {
   tft.fillRect(t.x + 4, t.y + 22, TILE_W - 8, TILE_H - 26, C_PANEL);
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(color, C_PANEL);
   tft.drawString(text, t.x + TILE_W / 2, t.y + 35, 4);
 }
 
-static void drawSimpleTile(int tile, PidId id, int decimals, uint16_t color) {
+static void drawSimpleTile(const Tile &tile, PidId id, int decimals, uint16_t color) {
   const Pid &p = pids[id];
   if (!p.valid) drawTileValue(tile, "--", C_EDGE);
   else drawTileValue(tile, String(p.value, decimals), color);
@@ -570,6 +632,18 @@ static void drawSimpleTile(int tile, PidId id, int decimals, uint16_t color) {
 static String signedInt(float v) {
   long n = lroundf(v);
   return (n > 0 ? "+" : "") + String(n);
+}
+
+// Short / long term fuel trim pair, e.g. "+2/-5"
+static void drawTrimTile(const Tile &tile, PidId sid, PidId lid) {
+  const Pid &s = pids[sid], &l = pids[lid];
+  if (!s.valid && !l.valid) {
+    drawTileValue(tile, "--", C_EDGE);
+  } else {
+    float worst = max(s.valid ? fabsf(s.value) : 0.0f, l.valid ? fabsf(l.value) : 0.0f);
+    String txt = (s.valid ? signedInt(s.value) : String("-")) + "/" + (l.valid ? signedInt(l.value) : String("-"));
+    drawTileValue(tile, txt, worst > 25 ? C_BAD : worst > 15 ? C_WARN : C_TEXT);
+  }
 }
 
 static void updateGauges() {
@@ -584,36 +658,80 @@ static void updateGauges() {
   }
   if (pids[P_ECT].dirty) {
     float v = pids[P_ECT].value;
-    drawSimpleTile(0, P_ECT, 0, v >= 230 ? C_BAD : v >= 220 ? C_WARN : v < 140 ? C_ACCENT : C_TEXT);
+    drawSimpleTile(TILES[0], P_ECT, 0, v >= 230 ? C_BAD : v >= 220 ? C_WARN : v < 140 ? C_ACCENT : C_TEXT);
     pids[P_ECT].dirty = false;
   }
   if (pids[P_IAT].dirty) {
-    drawSimpleTile(1, P_IAT, 0, C_TEXT);
+    drawSimpleTile(TILES[1], P_IAT, 0, C_TEXT);
     pids[P_IAT].dirty = false;
   }
   if (pids[P_VOLT].dirty) {
     float v = pids[P_VOLT].value;
-    drawSimpleTile(2, P_VOLT, 1, (v < 11.8f || v > 15.2f) ? C_BAD : v < 12.2f ? C_WARN : C_TEXT);
+    drawSimpleTile(TILES[2], P_VOLT, 1, (v < 11.8f || v > 15.2f) ? C_BAD : v < 12.2f ? C_WARN : C_TEXT);
     pids[P_VOLT].dirty = false;
   }
   if (pids[P_LOAD].dirty) {
-    drawSimpleTile(3, P_LOAD, 0, C_TEXT);
+    drawSimpleTile(TILES[3], P_LOAD, 0, C_TEXT);
     pids[P_LOAD].dirty = false;
   }
   if (pids[P_TPS].dirty) {
-    drawSimpleTile(4, P_TPS, 0, C_TEXT);
+    drawSimpleTile(TILES[4], P_TPS, 0, C_TEXT);
     pids[P_TPS].dirty = false;
   }
   if (pids[P_STFT].dirty || pids[P_LTFT].dirty) {
-    const Pid &s = pids[P_STFT], &l = pids[P_LTFT];
-    if (!s.valid && !l.valid) {
-      drawTileValue(5, "--", C_EDGE);
-    } else {
-      float worst = max(s.valid ? fabsf(s.value) : 0.0f, l.valid ? fabsf(l.value) : 0.0f);
-      String txt = (s.valid ? signedInt(s.value) : String("-")) + "/" + (l.valid ? signedInt(l.value) : String("-"));
-      drawTileValue(5, txt, worst > 25 ? C_BAD : worst > 15 ? C_WARN : C_TEXT);
-    }
+    drawTrimTile(TILES[5], P_STFT, P_LTFT);
     pids[P_STFT].dirty = pids[P_LTFT].dirty = false;
+  }
+}
+
+// ------------------------------------------------------------------ MORE page
+static const Tile MORE_TILES[6] = {
+  {4, 40, "B2 trim S/L (%)"}, {110, 40, "Trans (F)"},     {216, 40, "Timing (deg)"},
+  {4, 100, "MAF (g/s)"},      {110, 100, "Manifold kPa"}, {216, 100, "Fuel level %"},
+};
+
+static void drawMoreStatic() {
+  tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
+  for (const Tile &t : MORE_TILES) drawTileFrame(t);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C_LABEL, C_BG);
+  int y = 164;
+  tft.drawString(String(profile->name) + (vinYear ? String(" ") + vinYear : String("")) + " (by " + detectedBy + ")", 8, y, 2);
+  tft.setTextColor(C_EDGE, C_BG);
+  if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
+  if (profile->gmTransTemp) tft.drawString("Trans temp is GM-specific (experimental).", 8, y + 40, 2);
+  else tft.drawString("Trans temp: GM CAN trucks only.", 8, y + 40, 2);
+  for (Pid &p : pids) p.dirty = true;
+}
+
+static void updateMore() {
+  if (pids[P_STFT2].dirty || pids[P_LTFT2].dirty) {
+    if (profile->banks < 2) drawTileValue(MORE_TILES[0], "n/a", C_EDGE);
+    else drawTrimTile(MORE_TILES[0], P_STFT2, P_LTFT2);
+    pids[P_STFT2].dirty = pids[P_LTFT2].dirty = false;
+  }
+  if (pids[P_TRANS].dirty) {
+    float v = pids[P_TRANS].value;
+    if (!profile->gmTransTemp) drawTileValue(MORE_TILES[1], "n/a", C_EDGE);
+    else drawSimpleTile(MORE_TILES[1], P_TRANS, 0, v >= 240 ? C_BAD : v >= 210 ? C_WARN : C_TEXT);
+    pids[P_TRANS].dirty = false;
+  }
+  if (pids[P_TIMING].dirty) {
+    drawSimpleTile(MORE_TILES[2], P_TIMING, 0, C_TEXT);
+    pids[P_TIMING].dirty = false;
+  }
+  if (pids[P_MAF].dirty) {
+    drawSimpleTile(MORE_TILES[3], P_MAF, 1, C_TEXT);
+    pids[P_MAF].dirty = false;
+  }
+  if (pids[P_MAP].dirty) {
+    drawSimpleTile(MORE_TILES[4], P_MAP, 0, C_TEXT);
+    pids[P_MAP].dirty = false;
+  }
+  if (pids[P_FUEL].dirty) {
+    float v = pids[P_FUEL].value;
+    drawSimpleTile(MORE_TILES[5], P_FUEL, 0, v < 10 ? C_BAD : v < 20 ? C_WARN : C_TEXT);
+    pids[P_FUEL].dirty = false;
   }
 }
 
@@ -708,6 +826,107 @@ static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
       for (int i = 0; i < cnt && 2 + i * 2 + 1 < n; i++) addDtc(b[2 + i * 2], b[3 + i * 2], pending);
     }
   }
+}
+
+// GM CAN trucks (6L80 etc.): Mode 22 PID 1940 from the transmission module at CAN id 7E2,
+// transmission fluid temp = A - 40 deg C. Blocking; only called between normal queries.
+static void readGmTransTemp() {
+  Pid &p = pids[P_TRANS];
+  int8_t s = ELM_GENERAL_ERROR;
+  String resp;
+  if (elm.sendCommand_Blocking("ATSH7E2") == ELM_SUCCESS) {
+    s = elm.sendCommand_Blocking("221940");
+    resp = elm.payload;
+    elm.sendCommand_Blocking("ATSH7DF");  // back to the normal OBD broadcast address
+  }
+  int i = resp.indexOf("621940");
+  int hi = -1, lo = -1;
+  if (i >= 0 && (int)resp.length() >= i + 8) {
+    hi = hexVal(resp[i + 6]);
+    lo = hexVal(resp[i + 7]);
+  }
+  int a = (hi >= 0 && lo >= 0) ? (hi << 4 | lo) : -1;
+  if (s == ELM_SUCCESS && a >= 0) {
+    float f = cToF(a - 40);
+    if (!p.valid || fabsf(f - p.value) > 0.05f) p.dirty = true;
+    p.value = f;
+    p.valid = true;
+    p.fails = 0;
+    lastEcuOk = millis();
+    okCount++;
+  } else {
+    Serial.printf("Trans temp: state %d reply '%s'\n", s, resp.c_str());
+    if (++p.fails >= 3) {
+      p.unsupported = true;
+      p.retryAt = millis() + 60000;
+      if (p.valid) p.dirty = true;
+      p.valid = false;
+    }
+  }
+}
+
+// VIN from a Mode 09 PID 02 reply.
+//   CAN:   "014" "0:490201314743..." "1:..." "2:..."  (ASCII after 49 02 01)
+//   J1850: five lines "49 02 NN d1 d2 d3 d4"           (4 data bytes per line)
+static String parseVin(const char *payload) {
+  String all(payload), chars, multi;
+  int start = 0;
+  while (start <= (int)all.length()) {
+    int end = all.indexOf('\r', start);
+    if (end < 0) end = all.length();
+    String line = all.substring(start, end);
+    start = end + 1;
+    line.trim();
+    int colon = line.indexOf(':');
+    if (colon >= 0) {
+      multi += line.substring(colon + 1);
+      continue;
+    }
+    uint8_t b[32];
+    int n = hexToBytes(line, b, sizeof(b));
+    if (n >= 4 && b[0] == 0x49 && b[1] == 0x02)
+      for (int i = 3; i < n; i++) chars += (char)b[i];
+  }
+  if (multi.length()) {
+    uint8_t b[64];
+    int n = hexToBytes(multi, b, sizeof(b));
+    if (n >= 4 && b[0] == 0x49 && b[1] == 0x02)
+      for (int i = 3; i < n; i++) chars += (char)b[i];
+  }
+  String v;
+  for (unsigned i = 0; i < chars.length(); i++)
+    if (isalnum((unsigned char)chars[i])) v += chars[i];
+  return v.length() >= 17 ? v.substring(v.length() - 17) : String("");
+}
+
+static int yearFromVin(char c) {
+  if (c >= '1' && c <= '9') return 2000 + (c - '0');
+  const char *L = "ABCDEFGHJKLMNPRSTVWXY";
+  const char *p = strchr(L, c);
+  return p ? 2010 + (p - L) : 0;
+}
+
+// Pick the vehicle profile: from the VIN if the vehicle reports one, else from the protocol.
+static void detectVehicle(char protocolChar) {
+  vin = "";
+  vinYear = 0;
+  if (elm.sendCommand_Blocking("0902") == ELM_SUCCESS) vin = parseVin(elm.payload);
+  Serial.printf("VIN reply '%s' -> '%s'\n", elm.payload, vin.c_str());
+  if (vin.length() == 17) {
+    detectedBy = "VIN";
+    vinYear = yearFromVin(vin[9]);
+    String wmi = vin.substring(0, 3);
+    bool gmTruck = (wmi[0] >= '1' && wmi[0] <= '3') && wmi[1] == 'G' && (wmi[2] == 'C' || wmi[2] == 'T');
+    if (wmi == "5GT") profile = &PROF_H3;
+    else if (gmTruck && isCan) profile = &PROF_SILVERADO;
+    else profile = &PROF_GENERIC;
+  } else {
+    detectedBy = "protocol";
+    if (protocolChar == '2') profile = &PROF_H3;             // J1850 VPW
+    else if (protocolChar == '6') profile = &PROF_SILVERADO; // CAN 11 bit 500k
+    else profile = &PROF_GENERIC;
+  }
+  Serial.printf("Vehicle: %s (by %s)\n", profile->name, detectedBy.c_str());
 }
 
 static void drawCodesPage();
@@ -858,8 +1077,8 @@ static const Btn BTN_NEWADAPTER = {110, 200, 100, 36};
 static const Btn BTN_TOUCHCAL = {216, 200, 100, 36};
 
 static void drawLinkRow(int row, const char *label, const String &value, uint16_t color = C_TEXT) {
-  int y = TAB_H + 8 + row * 22;
-  tft.fillRect(0, y, W, 20, C_BG);
+  int y = TAB_H + 4 + row * 20;
+  tft.fillRect(0, y, W, 18, C_BG);
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
   tft.drawString(label, 8, y, 2);
@@ -874,18 +1093,20 @@ static void updateLinkDynamic() {
   else if (c == C_GOOD) st = "Reading data";
   else if (ecuNoAnswer) st = "No answer (key off?)";
   else st = "Waiting for the truck";
-  drawLinkRow(2, "Status", st, c);
-  drawLinkRow(5, "Readings/sec", String(readingsPerSec, 1));
+  drawLinkRow(5, "Status", st, c);
+  drawLinkRow(6, "Readings/sec", String(readingsPerSec, 1));
   const Pid &v = pids[P_VOLT];
-  drawLinkRow(6, "Battery", v.valid ? String(v.value, 1) + " V" : String("--"));
+  drawLinkRow(7, "Battery", v.valid ? String(v.value, 1) + " V" : String("--"));
 }
 
 static void drawLinkPage() {
   tft.fillRect(0, TAB_H, W, H - TAB_H, C_BG);
-  drawLinkRow(0, "Adapter", adapterName.length() ? adapterName : String("(no name)"));
-  drawLinkRow(1, "Address", macToString(adapterMac));
-  drawLinkRow(3, "Protocol", protoText);
-  drawLinkRow(4, "ELM version", elmVersion);
+  String veh = (vinYear ? String(vinYear) + " " : String("")) + profile->name + " (by " + detectedBy + ")";
+  drawLinkRow(0, "Vehicle", veh);
+  drawLinkRow(1, "VIN", vin.length() ? vin : String("not reported"));
+  drawLinkRow(2, "Adapter", (adapterName.length() ? adapterName : String("(no name)")) + "  " + macToString(adapterMac));
+  drawLinkRow(3, "ELM version", elmVersion);
+  drawLinkRow(4, "Protocol", protoText);
   updateLinkDynamic();
   tft.setTextDatum(BR_DATUM);
   tft.setTextColor(C_EDGE, C_BG);
@@ -900,6 +1121,7 @@ static void drawPage() {
   drawTabs();
   drawStatusDot(true);
   if (page == PG_GAUGES) drawGaugesStatic();
+  else if (page == PG_MORE) drawMoreStatic();
   else if (page == PG_CODES) drawCodesPage();
   else drawLinkPage();
 }
@@ -1067,7 +1289,10 @@ static void tryInit() {
   isCan = pc >= '6' && pc <= '9';
   protoText = String(protocolName(pc));
   Serial.printf("ELM %s, protocol %s (%s)\n", elmVersion.c_str(), dpn.c_str(), protoText.c_str());
+  showMessage("Talking to the truck", "Reading the VIN...", protoText);
+  detectVehicle(pc);
   resetPids();
+  nextTransAt = 0;
   lastEcuOk = millis();
   ecuNoAnswer = false;
   timeoutsInRow = 0;
@@ -1103,7 +1328,7 @@ static void handleTap(int x, int y) {
       break;
   }
 
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < N_TABS; i++) {
     if (hit(TABS[i], x, y)) {
       if ((int)page != i) {
         page = (Page)i;
@@ -1244,6 +1469,7 @@ void loop() {
         }
       }
       if (page == PG_GAUGES) updateGauges();
+      else if (page == PG_MORE) updateMore();
       break;
     }
   }
