@@ -13,6 +13,16 @@ OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chev
 
 ## Screens
 
+Photos from a real vehicle (engine idling, one stored misfire code):
+
+| | |
+|---|---|
+| ![Gauges: RPM, MPH, coolant, intake air, battery, load, throttle, fuel trims](docs/img/gauges.jpg) | ![Codes: check engine light on, P0305 cylinder 5 misfire with a freeze frame](docs/img/codes.jpg) |
+| **GAUGES** while idling | **CODES**: a stored P0305 (FF = freeze frame saved) |
+| ![Clear codes confirmation](docs/img/clear-confirm.jpg) | ![Codes cleared, check engine light off](docs/img/cleared.jpg) |
+| **CLEAR** asks first | After clearing: light off, history keeps the code |
+
+
 | Tab | What it shows |
 |---|---|
 | **GAUGES** | Big RPM (with bar) and MPH, then coolant °F, intake air °F, battery volts, engine load %, throttle %, fuel trims (short/long term, bank 1). Values turn amber or red when out of range. Tap the RPM/speed area to switch between day and night brightness. |
