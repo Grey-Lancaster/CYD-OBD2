@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5.3"
+#define FW_VERSION "0.5.4"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -876,9 +876,33 @@ static HistEntry *histFind(const char *code) {
 }
 
 // Count this power-up as a new drive for the vehicle (once per power-up).
+// v0.5.3 and older misread J1850 VINs (frame headers read as letters), giving tags like
+// "6I6820I9" for a real tail "6820xxx9...": c9 I c10 c11 c12 c13 I c14. Move that history
+// (and its drive count) to the real VIN once it is read correctly.
+static void histAdoptMisreadVin() {
+  if (vin.length() != 17) return;
+  String bad;
+  for (int i = 0; i < histCount; i++) {
+    String t(hist[i].veh);
+    if (t.length() != 8 || (t.indexOf('I') < 0 && t.indexOf('O') < 0 && t.indexOf('Q') < 0)) continue;
+    if (t.substring(2, 6) != vehTag.substring(0, 4) || t[7] != vehTag[4]) continue;
+    strlcpy(hist[i].veh, vehTag.c_str(), sizeof(hist[i].veh));
+    bad = t;
+  }
+  if (!bad.length()) return;
+  String oldKey = "dv_" + bad, newKey = "dv_" + vehTag;
+  uint16_t oldDrives = prefs.getUShort(oldKey.c_str(), 0);
+  if (oldDrives > prefs.getUShort(newKey.c_str(), 0)) prefs.putUShort(newKey.c_str(), oldDrives);
+  prefs.remove(oldKey.c_str());
+  prefs.remove(("vn_" + bad).c_str());
+  histSave();
+  Serial.printf("History moved from misread VIN tag %s to %s\n", bad.c_str(), vehTag.c_str());
+}
+
 static void histStartDrive() {
   vehTag = vin.length() == 17 ? vin.substring(9) : String(profile->id);
   if (driveCountedFor == vehTag) return;
+  histAdoptMisreadVin();
   String key = "dv_" + vehTag;
   prefs.putString(("vn_" + vehTag).c_str(), (vinYear ? String(vinYear) + " " : String("")) + profile->name);
   currentDrive = prefs.getUShort(key.c_str(), 0) + 1;
@@ -997,39 +1021,42 @@ static void addDtc(uint8_t a, uint8_t b, bool pending) {
 //   J1850 / ISO 9141 / KWP: one line per 3 codes, "43 01 33 00 00 00 00" (zero padded)
 //   CAN single frame:       "43 01 01 33" (byte 2 = number of codes)
 //   CAN multi frame:        "00A" then "0:43 04 ..." "1:..." continuation lines
-static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
-  String all(payload);
-  all.replace("\n", "");
-  String multi;  // joined CAN multi-frame data
-  int start = 0;
-  while (start <= (int)all.length()) {
-    int end = all.indexOf('\r', start);
-    if (end < 0) end = all.length();
-    String line = all.substring(start, end);
-    start = end + 1;
-    line.trim();
-    if (!line.length()) continue;
-    int colon = line.indexOf(':');
-    if (colon >= 0) {
-      multi += line.substring(colon + 1);
-      continue;
-    }
-    uint8_t b[64];
-    int n = hexToBytes(line, b, sizeof(b));
-    if (n < 1 || b[0] != svc) continue;
-    if (isCan) {
-      int cnt = n >= 2 ? b[1] : 0;
-      for (int i = 0; i < cnt && 2 + i * 2 + 1 < n; i++) addDtc(b[2 + i * 2], b[3 + i * 2], pending);
-    } else {
-      for (int i = 1; i + 1 < n; i += 2) addDtc(b[i], b[i + 1], pending);
+// All hex digits of an ELMduino payload as bytes. ELMduino strips the spaces AND the line
+// breaks: J1850 frames arrive back to back ("43xxxxxxxxxxxx43xxxx..."), and CAN multi-frame
+// replies arrive already joined (the "0:", "1:" markers removed).
+static int payloadBytes(const char *payload, uint8_t *out, int maxOut) {
+  String p(payload);  // status words the ELM327 can put in front of the data (their A/C/E/B are hex digits)
+  p.replace("SEARCHING", "");
+  p.replace("BUSINIT", "");
+  int n = 0, hi = -1;
+  for (const char *c = p.c_str(); *c && n < maxOut; c++) {
+    int v = hexVal(*c);
+    if (v < 0) continue;
+    if (hi < 0) hi = v;
+    else {
+      out[n++] = (hi << 4) | v;
+      hi = -1;
     }
   }
-  if (multi.length()) {
-    uint8_t b[128];
-    int n = hexToBytes(multi, b, sizeof(b));
-    if (n >= 2 && b[0] == svc) {
-      int cnt = b[1];
-      for (int i = 0; i < cnt && 2 + i * 2 + 1 < n; i++) addDtc(b[2 + i * 2], b[3 + i * 2], pending);
+  return n;
+}
+
+// Mode 03 / 07 reply.
+//   J1850 / ISO: 7-byte frames "43 a1 b1 a2 b2 a3 b3", one per 3 codes (and per module), padded with 00 00.
+//   CAN:         "43 <count> a1 b1 ...", one block per module.
+static void parseDtcReply(const char *payload, uint8_t svc, bool pending) {
+  uint8_t b[128];
+  int n = payloadBytes(payload, b, sizeof(b));
+  int i = 0;
+  while (i < n && b[i] == svc) {
+    if (isCan) {
+      int cnt = i + 1 < n ? b[i + 1] : 0;
+      int k = 0;
+      for (; k < cnt && i + 3 + k * 2 < n; k++) addDtc(b[i + 2 + k * 2], b[i + 3 + k * 2], pending);
+      i += 2 + k * 2;
+    } else {
+      for (int k = 1; k + 1 < 7 && i + k + 1 < n; k += 2) addDtc(b[i + k], b[i + k + 1], pending);
+      i += 7;
     }
   }
 }
@@ -1071,38 +1098,25 @@ static void readGmTransTemp() {
   }
 }
 
-// VIN from a Mode 09 PID 02 reply.
-//   CAN:   "014" "0:490201314743..." "1:..." "2:..."  (ASCII after 49 02 01)
-//   J1850: five lines "49 02 NN d1 d2 d3 d4"           (4 data bytes per line)
+// VIN from a Mode 09 PID 02 reply (see payloadBytes: no line breaks left).
+//   CAN:   "49 02 01" then the 17 ASCII characters
+//   J1850: five frames "49 02 NN d1 d2 d3 d4" back to back (the first one 00 00 00 + 1 character)
 static String parseVin(const char *payload) {
-  String all(payload), chars, multi;
-  int start = 0;
-  while (start <= (int)all.length()) {
-    int end = all.indexOf('\r', start);
-    if (end < 0) end = all.length();
-    String line = all.substring(start, end);
-    start = end + 1;
-    line.trim();
-    int colon = line.indexOf(':');
-    if (colon >= 0) {
-      multi += line.substring(colon + 1);
+  uint8_t b[128];
+  int n = payloadBytes(payload, b, sizeof(b));
+  String v;
+  for (int i = 0; i < n && v.length() < 17;) {
+    if (i + 2 < n && b[i] == 0x49 && b[i + 1] == 0x02) {  // frame header + frame number
+      i += 3;
       continue;
     }
-    uint8_t b[32];
-    int n = hexToBytes(line, b, sizeof(b));
-    if (n >= 4 && b[0] == 0x49 && b[1] == 0x02)
-      for (int i = 3; i < n; i++) chars += (char)b[i];
+    if (isalnum(b[i])) v += (char)toupper(b[i]);
+    i++;
   }
-  if (multi.length()) {
-    uint8_t b[64];
-    int n = hexToBytes(multi, b, sizeof(b));
-    if (n >= 4 && b[0] == 0x49 && b[1] == 0x02)
-      for (int i = 3; i < n; i++) chars += (char)b[i];
-  }
-  String v;
-  for (unsigned i = 0; i < chars.length(); i++)
-    if (isalnum((unsigned char)chars[i])) v += chars[i];
-  return v.length() >= 17 ? v.substring(v.length() - 17) : String("");
+  if (v.length() != 17) return "";
+  for (unsigned k = 0; k < v.length(); k++)
+    if (v[k] == 'I' || v[k] == 'O' || v[k] == 'Q') return "";  // never in a real VIN: misread
+  return v;
 }
 
 static int yearFromVin(char c) {
@@ -1892,6 +1906,16 @@ static int histVehicles(String *tags, int max) {
   return n;
 }
 
+// History key: the last 8 VIN characters, or a profile id (H3 / SILV / GEN) when no VIN was reported.
+static String vehIdText(const String &tag) {
+  if (tag.length() == 8) return "VIN ending " + htmlEscape(tag);
+  return F("No VIN reported (detected by protocol)");
+}
+
+static String drivesText(unsigned n) {
+  return String(n) + (n == 1 ? " drive" : " drives");
+}
+
 static void handleRoot() {
   String h;
   h.reserve(8000);
@@ -1912,8 +1936,8 @@ static void handleRoot() {
   if (nv == 0) h += F("<div class='card'>No codes recorded yet. Codes are saved each time the CYD reads them in the vehicle.</div>");
   for (int v = 0; v < nv; v++) {
     String key = "dv_" + tags[v];
-    h += "<div class='card'><h2>" + htmlEscape(vehicleName(tags[v].c_str())) + "</h2><p class='mu'>Tag " + htmlEscape(tags[v]) +
-         " &middot; " + prefs.getUShort(key.c_str(), 0) + " drives so far</p>";
+    h += "<div class='card'><h2>" + htmlEscape(vehicleName(tags[v].c_str())) + "</h2><p class='mu'>" + vehIdText(tags[v]) +
+         " &middot; " + drivesText(prefs.getUShort(key.c_str(), 0)) + " so far</p>";
     h += F("<table><tr><th>Code</th><th>Description</th><th>Status</th><th>Seen</th></tr>");
     for (int i = 0; i < histCount; i++) {
       const HistEntry &e = hist[i];
