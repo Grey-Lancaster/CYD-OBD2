@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5"
+#define FW_VERSION "0.5.1"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -1998,6 +1998,8 @@ static void enterHome() {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
     homeLvReady = true;
   }
+  // Nothing saved: begin() shows its own screens (language, picker) at once, so ours must not go on top.
+  bool haveSaved = !TouchWifiProvisioner::savedNetworks().empty();
   TouchWifiProvisioner::setOnDisconnected([]() {
     homeWifiUp = false;
     if (!homePickerOpen && !homeOtaRunning) drawHome();
@@ -2009,14 +2011,25 @@ static void enterHome() {
     if (!homeServicesUp) homeStartServices();
     drawHome();
   });
-  lv_timer_handler();  // LVGL's first full-screen paint, before our own screen goes on top
+  lv_obj_invalidate(lv_scr_act());
+  lv_timer_handler();  // LVGL's first full-screen paint
   homeSince = millis();
   homeLastTouch = millis();
-  if (!homeWifiUp) drawHome();
+  if (!homeWifiUp && haveSaved) drawHome();  // "trying saved networks" until it connects or the picker opens
 }
 
 static void homeLoop() {
   TouchWifiProvisioner::loop();
+  // The library builds its screens later too (saved networks out of range): when its widgets
+  // change, repaint the whole LVGL screen so none of our own drawing is left underneath.
+  static uint32_t lvKids = 0;
+  if (!homeWifiUp) {
+    uint32_t k = lv_obj_get_child_cnt(lv_scr_act());
+    if (k != lvKids) {
+      lvKids = k;
+      if (k) lv_obj_invalidate(lv_scr_act());
+    }
+  }
   // LVGL only runs while the library's own screens (language, picker, keyboard) may be up.
   if (!homeWifiUp || homePickerOpen) lv_timer_handler();
   if (homeServicesUp) {
