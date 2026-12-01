@@ -1,6 +1,6 @@
 {
-  "name": "CYD-OBD 0.5 (ILI9341, inverted colours)",
-  "version": "0.5",
+  "name": "CYD-OBD 0.5.1 (ILI9341, inverted colours)",
+  "version": "0.5.1",
   "new_install_prompt_erase": true,
   "builds": [
     {
