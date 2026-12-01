@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5.2"
+#define FW_VERSION "0.5.3"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -843,7 +843,9 @@ struct HistEntry {
   uint16_t firstDrive, lastDrive, drives, clearedDrive;
   FreezeFrame ff;
 };
-static const uint8_t HF_STORED = 1, HF_PENDING = 2, HF_CLEARED = 4;
+// HF_CLEARED: cleared with the CYD. HF_GONE: no longer reported by the vehicle (cleared by another
+// tool, battery disconnected, or dropped by the engine computer). Both keep the drive in clearedDrive.
+static const uint8_t HF_STORED = 1, HF_PENDING = 2, HF_CLEARED = 4, HF_GONE = 8;
 static const int HIST_MAX = 40;
 static const uint8_t HIST_VERSION = 1;
 static HistEntry hist[HIST_MAX];
@@ -902,7 +904,8 @@ static void histRecord(const char *code, bool pending, const FreezeFrame *ff) {
   }
   if (e->lastDrive != currentDrive || e->drives == 0) e->drives++;
   e->lastDrive = currentDrive;
-  e->flags = (e->flags & ~HF_CLEARED) | (pending ? HF_PENDING : HF_STORED);
+  if (e->flags & (HF_CLEARED | HF_GONE)) e->flags = 0;  // back again: start its status fresh
+  e->flags |= pending ? HF_PENDING : HF_STORED;
   if (ff && ff->valid) e->ff = *ff;
 }
 
@@ -913,6 +916,23 @@ static void histMarkCleared() {
       hist[i].clearedDrive = currentDrive;
     }
   histSave();
+}
+
+// After a complete read: saved codes for this vehicle that it no longer reports are marked gone.
+static bool histMarkGone() {
+  bool changed = false;
+  for (int i = 0; i < histCount; i++) {
+    HistEntry &h = hist[i];
+    if (vehTag != h.veh || (h.flags & (HF_CLEARED | HF_GONE))) continue;
+    bool present = false;
+    for (int k = 0; k < dtcCount && !present; k++) present = strcmp(dtcs[k].code, h.code) == 0;
+    if (!present) {
+      h.flags |= HF_GONE;
+      h.clearedDrive = currentDrive;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 static void histEraseVehicle() {
@@ -1177,6 +1197,7 @@ static void readCodes(bool show = true) {
   milCount = 0;
   codesError = false;
   codesNote = "";
+  bool pendingReadOk = false;
 
   // Mode 01 PID 01: check engine light + number of stored codes (per module)
   int8_t s = elm.sendCommand_Blocking("0101");
@@ -1211,6 +1232,7 @@ static void readCodes(bool show = true) {
     s = elm.sendCommand_Blocking("07");
     Serial.printf("07 -> %d '%s'\n", s, elm.payload);
     if (s == ELM_SUCCESS) parseDtcReply(elm.payload, 0x47, true);
+    pendingReadOk = s == ELM_SUCCESS || s == ELM_NO_DATA;
     if (codesError) codesNote = "The adapter did not answer properly. Try again.";
   }
 
@@ -1222,7 +1244,9 @@ static void readCodes(bool show = true) {
     bool haveFf = anyStored && readFreezeFrame(ff, ffCode);
     for (int i = 0; i < dtcCount; i++)
       histRecord(dtcs[i].code, dtcs[i].pending, (haveFf && strcmp(ffCode, dtcs[i].code) == 0) ? &ff : nullptr);
-    if (dtcCount) histSave();
+    // Only a complete read (stored and pending) can say a saved code has gone away.
+    bool gone = pendingReadOk && histMarkGone();
+    if (dtcCount || gone) histSave();
     codeAlert = anyStored ? 2 : (dtcCount ? 1 : 0);
   }
   codesRead = true;
@@ -1421,7 +1445,7 @@ static void drawCodeDetail() {
   tft.setTextColor(now ? (pend ? C_WARN : C_BAD) : C_LABEL, C_BG);
   tft.drawString(code, 8, y, 4);
   tft.setTextDatum(TR_DATUM);
-  String status = now ? (pend ? "PENDING now" : "STORED now") : (e && (e->flags & HF_CLEARED) ? "Cleared" : "Not present now");
+  String status = now ? (pend ? "PENDING now" : "STORED now") : (e && (e->flags & HF_CLEARED) ? "Cleared" : e && (e->flags & HF_GONE) ? "Gone" : "Not present now");
   tft.drawString(status, W - 8, y + 5, 2);
   y += 28;
 
@@ -1894,8 +1918,9 @@ static void handleRoot() {
     for (int i = 0; i < histCount; i++) {
       const HistEntry &e = hist[i];
       if (tags[v] != e.veh) continue;
-      const char *cls = (e.flags & HF_CLEARED) ? "cl" : (e.flags & HF_STORED) ? "st" : "pe";
+      const char *cls = (e.flags & (HF_CLEARED | HF_GONE)) ? "cl" : (e.flags & HF_STORED) ? "st" : "pe";
       String status = (e.flags & HF_CLEARED) ? String("Cleared (drive ") + e.clearedDrive + ")"
+                      : (e.flags & HF_GONE)  ? String("Gone (drive ") + e.clearedDrive + ")"
                       : (e.flags & HF_STORED) ? String("Stored") : String("Pending");
       h += String("<tr><td class='code ") + cls + "'>" + e.code + "</td><td>" + htmlEscape(dtcFullDescription(e.code));
       if (e.ff.valid)
@@ -1939,6 +1964,8 @@ static void handleJson() {
     if (i) j += ",";
     j += String("{\"vehicle\":\"") + e.veh + "\",\"code\":\"" + e.code + "\",\"stored\":" + ((e.flags & HF_STORED) ? "true" : "false") +
          ",\"pending\":" + ((e.flags & HF_PENDING) ? "true" : "false") + ",\"cleared\":" + ((e.flags & HF_CLEARED) ? "true" : "false") +
+         ",\"gone\":" + ((e.flags & HF_GONE) ? "true" : "false") +
+         ((e.flags & (HF_CLEARED | HF_GONE)) ? String(",\"endedDrive\":") + e.clearedDrive : String("")) +
          ",\"firstDrive\":" + e.firstDrive + ",\"lastDrive\":" + e.lastDrive + ",\"drives\":" + e.drives;
     if (e.ff.valid)
       j += String(",\"freezeFrame\":{\"rpm\":") + e.ff.rpm + ",\"mph\":" + e.ff.mph + ",\"coolantF\":" + e.ff.coolF +
