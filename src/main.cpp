@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5.1"
+#define FW_VERSION "0.5.2"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -100,6 +100,8 @@ static String protoText = "?";
 static String elmVersion = "?";
 static bool isCan = false;
 static bool dimmed = false;
+static bool invertColours = false;  // web page setting: invert relative to the build's default
+static bool flipped = false;        // web page setting: screen turned 180 degrees (USB on the left)
 
 static uint32_t lastEcuOk = 0;      // last successful reading from the vehicle
 static bool ecuNoAnswer = false;    // ELM said UNABLE TO CONNECT (key off?)
@@ -138,6 +140,22 @@ static void showMessage(const char *title, const String &l1 = "", const String &
 
 static void setBacklight() {
   ledcWrite(BL_CHANNEL, dimmed ? 25 : 255);
+}
+
+// Rotation, colour inversion and the 3.5" centred viewport. Safe to call again at any time.
+static void applyDisplay() {
+#ifdef TFT_INVERSION_ON
+  const bool invBase = true;
+#else
+  const bool invBase = false;  // TFT_eSPI's ILI9341/ST7789/ST7796 init leaves inversion off
+#endif
+  tft.resetViewport();
+  tft.setRotation(flipped ? 3 : 1);  // landscape: 1 = USB on the right, 3 = turned 180 degrees
+  tft.invertDisplay(invBase != invertColours);
+  tft.fillScreen(C_BG);
+  // Bigger panels (3.5"): draw the 320x240 layout centred. All drawing and the touch
+  // calibration use viewport coordinates, so nothing else needs to know.
+  if (tft.width() > W || tft.height() > H) tft.setViewport((tft.width() - W) / 2, (tft.height() - H) / 2, W, H);
 }
 
 static String macToString(const uint8_t *m) {
@@ -326,7 +344,9 @@ static void calibrateTouch() {
       }
       if (n == 0) { i--; continue; }
       rx[i] = sumX / n; ry[i] = sumY / n;
-      sx[i] = tx[i]; sy[i] = ty[i];
+      // Store the fit in the normal orientation (touchXY mirrors it when turned 180 degrees).
+      sx[i] = flipped ? W - 1 - tx[i] : tx[i];
+      sy[i] = flipped ? H - 1 - ty[i] : ty[i];
     }
     ok = fitAffine(rx, ry, sx, sy, 5, fit, rms) && rms <= 12.0;
     Serial.printf("Touch cal: %s, rms %.1f px\n", ok ? "ok" : "inconsistent", rms);
@@ -352,6 +372,11 @@ static bool touchXY(int &x, int &y) {
   } else {
     x = map(p.xRaw, 0, 4095, 0, W - 1);
     y = map(p.yRaw, 0, 4095, 0, H - 1);
+  }
+  // The calibration is kept in the normal orientation; a 180-degree turn just mirrors it.
+  if (flipped) {
+    x = W - 1 - x;
+    y = H - 1 - y;
   }
   x = constrain(x, 0, W - 1);
   y = constrain(y, 0, H - 1);
@@ -1174,7 +1199,7 @@ static void readCodes(bool show = true) {
     }
   } else if (s == ELM_UNABLE_TO_CONNECT) {
     codesError = true;
-    codesNote = "No answer from the truck. Is the key ON?";
+    codesNote = "Vehicle not answering. Is the key ON?";
   }
 
   if (!codesError) {
@@ -1297,7 +1322,7 @@ static void drawCodesCurrent() {
   tft.setTextDatum(TL_DATUM);
   if (!codesRead) {
     tft.setTextColor(C_TEXT, C_BG);
-    tft.drawString("Tap READ to check the truck", 8, y + 40, 2);
+    tft.drawString("Tap READ to check the vehicle", 8, y + 40, 2);
     tft.drawString("for trouble codes.", 8, y + 58, 2);
     tft.setTextColor(C_LABEL, C_BG);
     tft.drawString("Key ON (engine running or not).", 8, y + 90, 2);
@@ -1458,12 +1483,12 @@ static void drawCodesPage() {
     case CV_DETAIL: drawCodeDetail(); break;
     case CV_CONFIRM_CLEAR:
       drawConfirm("Clear all trouble codes?", "Turns off the check engine light and",
-                  "resets the emissions readiness monitors", "(the truck re-learns them while driving).",
+                  "resets the emissions readiness monitors", "(it re-learns them while driving).",
                   "Engine OFF, key ON.", "CLEAR CODES");
       break;
     case CV_CONFIRM_ERASE:
       drawConfirm("Erase code history?", "Deletes the saved history for this", "vehicle on the CYD. Nothing is sent",
-                  "to the truck.", "This cannot be undone.", "ERASE");
+                  "to the vehicle.", "This cannot be undone.", "ERASE");
       break;
   }
 }
@@ -1554,7 +1579,7 @@ static void updateLinkDynamic() {
   if (!SerialBT.connected()) st = "Bluetooth disconnected";
   else if (c == C_GOOD) st = "Reading data";
   else if (ecuNoAnswer) st = "No answer (key off?)";
-  else st = "Waiting for the truck";
+  else st = "Waiting for the vehicle";
   drawLinkRow(5, "Status", st, c);
   drawLinkRow(6, "Readings/sec", String(readingsPerSec, 1));
   const Pid &v = pids[P_VOLT];
@@ -1748,11 +1773,11 @@ static void tryInit() {
     nextAttempt = 0;
     return;
   }
-  showMessage("Talking to the truck", "Finding the OBD protocol...", "(can take up to 30 s the first time)");
+  showMessage("Talking to the vehicle", "Finding the OBD protocol...", "(can take up to 30 s the first time)");
   // payload of 256 chars: room for multi-line trouble code replies
   if (!elm.begin(SerialBT, false, 4000, '0', 256)) {
     Serial.println("ELM init failed");
-    showConnectProblem("No answer from truck", "Adapter is connected. Turn the key ON", "(engine running is best). Retrying...");
+    showConnectProblem("No answer from vehicle", "Adapter is connected. Turn the key ON", "(engine running is best). Retrying...");
     nextAttempt = millis() + 6000;
     return;
   }
@@ -1762,11 +1787,11 @@ static void tryInit() {
   isCan = pc >= '6' && pc <= '9';
   protoText = String(protocolName(pc));
   Serial.printf("ELM %s, protocol %s (%s)\n", elmVersion.c_str(), dpn.c_str(), protoText.c_str());
-  showMessage("Talking to the truck", "Reading the VIN...", protoText);
+  showMessage("Talking to the vehicle", "Reading the VIN...", protoText);
   detectVehicle(pc);
   histStartDrive();
   // Check for codes once per connection, so the history builds up without tapping READ.
-  showMessage("Talking to the truck", "Checking for trouble codes...", profile->name);
+  showMessage("Talking to the vehicle", "Checking for trouble codes...", profile->name);
   readCodes(false);
   resetPids();
   nextTransAt = 0;
@@ -1860,7 +1885,7 @@ static void handleRoot() {
 
   String tags[8];
   int nv = histVehicles(tags, 8);
-  if (nv == 0) h += F("<div class='card'>No codes recorded yet. Codes are saved each time the CYD reads them in the truck.</div>");
+  if (nv == 0) h += F("<div class='card'>No codes recorded yet. Codes are saved each time the CYD reads them in the vehicle.</div>");
   for (int v = 0; v < nv; v++) {
     String key = "dv_" + tags[v];
     h += "<div class='card'><h2>" + htmlEscape(vehicleName(tags[v].c_str())) + "</h2><p class='mu'>Tag " + htmlEscape(tags[v]) +
@@ -1881,8 +1906,30 @@ static void handleRoot() {
     }
     h += F("</table></div>");
   }
+  h += F("<div class='card'><h2>Display</h2><form method='post' action='/settings'>"
+         "<label><input type='checkbox' name='inv' value='1'");
+  if (invertColours) h += F(" checked");
+  h += F("> Invert colours <span class='mu'>(for a negative-looking picture)</span></label><br>"
+         "<label><input type='checkbox' name='flip' value='1'");
+  if (flipped) h += F(" checked");
+  h += F("> Rotate 180&deg; <span class='mu'>(USB on the left; touch follows)</span></label><br>"
+         "<button type='submit' style='margin-top:10px;padding:6px 16px'>Save</button></form></div>");
   h += F("</main></body></html>");
   web.send(200, "text/html", h);
+}
+
+static void drawHome();
+
+static void handleSettings() {
+  invertColours = web.hasArg("inv");
+  flipped = web.hasArg("flip");
+  prefs.putBool("inv", invertColours);
+  prefs.putBool("flip", flipped);
+  applyDisplay();
+  if (homePickerOpen) lv_obj_invalidate(lv_scr_act());
+  else drawHome();
+  web.sendHeader("Location", "/");
+  web.send(303);
 }
 
 static void handleJson() {
@@ -1931,7 +1978,7 @@ static void drawHome() {
     tft.setTextColor(C_LABEL, C_BG);
     tft.drawString("Trying the saved networks. The network", 8, y, 2);
     tft.drawString("picker opens if none is in range.", 8, y + 18, 2);
-    tft.drawString("No WiFi for 3 minutes: back to truck mode.", 8, y + 36, 2);
+    tft.drawString("No WiFi for 3 min: back to vehicle mode.", 8, y + 36, 2);
     return;  // buttons only once WiFi is up (the picker may take over the screen)
   }
   String tags[8];
@@ -1942,9 +1989,9 @@ static void drawHome() {
   tft.setTextColor(C_LABEL, C_BG);
   tft.drawString("Web page: history + firmware update.", 8, y, 2);
   y += 18;
-  tft.drawString("Back to the truck: TRUCK MODE or power", 8, y, 2);
-  tft.drawString("it up in the truck.", 8, y + 18, 2);
-  drawButton(HOME_BTNS[0], "TRUCK MODE", C_ACCENT);
+  tft.drawString("Back to the vehicle: tap VEHICLE, or", 8, y, 2);
+  tft.drawString("just power it up in the vehicle.", 8, y + 18, 2);
+  drawButton(HOME_BTNS[0], "VEHICLE", C_ACCENT);
   drawButton(HOME_BTNS[1], "WIFI", C_TEXT);
   drawButton(HOME_BTNS[2], dimmed ? "BRIGHT" : "DIM", C_LABEL);
 }
@@ -1953,6 +2000,7 @@ static void homeStartServices() {
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   web.on("/", handleRoot);
   web.on("/api/history", handleJson);
+  web.on("/settings", HTTP_POST, handleSettings);
   ElegantOTA.begin(&web);
   ElegantOTA.onStart([]() {
     homeOtaRunning = true;
@@ -2038,7 +2086,7 @@ static void homeLoop() {
   }
   // Not at home after all (no WiFi for 3 minutes, nobody touching): try the truck again.
   if (!homeWifiUp && !homePickerOpen && millis() - homeSince > 180000 && millis() - homeLastTouch > 180000) {
-    showMessage("No WiFi here", "Trying the truck again...", "", C_WARN);
+    showMessage("No WiFi here", "Trying the vehicle again...", "", C_WARN);
     delay(1500);
     ESP.restart();
   }
@@ -2047,7 +2095,7 @@ static void homeLoop() {
 static void homeTap(int x, int y) {
   homeLastTouch = millis();
   if (hit(HOME_BTNS[0], x, y)) {
-    showMessage("Truck mode", "Restarting...");
+    showMessage("Vehicle mode", "Restarting...");
     delay(500);
     ESP.restart();
   } else if (hit(HOME_BTNS[1], x, y)) {
@@ -2147,7 +2195,7 @@ void setup() {
   }
 
   tft.init();
-  tft.setRotation(1);  // landscape, USB on the right
+  tft.setRotation(1);
   tft.fillScreen(C_BG);
 #ifdef ENV_CYD2B
   // Gamma curve selection for the cyd2b panel (same as CYD-PhotoFrame)
@@ -2157,14 +2205,14 @@ void setup() {
   tft.writecommand(0x26);
   tft.writedata(1);
 #endif
-  // Bigger panels (3.5"): draw the 320x240 layout centred. All drawing and the touch
-  // calibration use viewport coordinates, so nothing else needs to know.
-  if (tft.width() > W || tft.height() > H) tft.setViewport((tft.width() - W) / 2, (tft.height() - H) / 2, W, H);
   ledcSetup(BL_CHANNEL, 5000, 8);
   ledcAttachPin(BL_PIN, BL_CHANNEL);
 
   prefs.begin("cydobd", false);
   dimmed = prefs.getBool("dim", false);
+  invertColours = prefs.getBool("inv", false);
+  flipped = prefs.getBool("flip", false);
+  applyDisplay();
   setBacklight();
   histLoad();
 

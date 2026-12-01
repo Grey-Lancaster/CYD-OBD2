@@ -27,17 +27,18 @@ OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chev
 - **Drives, not dates:** there is no clock, so a "drive" is one power-up during which the vehicle answered. The counter is kept per vehicle (by VIN, or by profile when the VIN isn't reported).
 - **Freeze frame:** when stored codes are present, the CYD reads the snapshot the engine computer saved when the code set (Mode 02: RPM, MPH, coolant, intake air, load, fuel trims) and keeps it with that code. "FF" in the list marks codes that have one.
 
-The dot at the top right is green when data is arriving, amber when the adapter is connected but the truck isn't answering (key off), and red when Bluetooth is down.
+The dot at the top right is green when data is arriving, amber when the adapter is connected but the vehicle isn't answering (key off), and red when Bluetooth is down.
 
 ## Home mode (WiFi)
 
 Bring the CYD into the house to read its saved code history on your phone or computer, or to update it.
 
-- **When it starts:** the CYD always tries the truck's adapter first. If it can't reach it 3 times in a row (about a minute), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. Bluetooth is shut down and WiFi starts.
+- **When it starts:** the CYD always tries the vehicle's adapter first. If it can't reach it 3 times in a row (about a minute), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. Bluetooth is shut down and WiFi starts.
 - **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.6.8). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to 5 networks. The **WIFI** button on the home screen opens the picker again.
 - **Web page:** `http://cyd-obd2.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
 - **Firmware updates over WiFi:** `http://cyd-obd2.local/update` (ElegantOTA). Upload `CYD-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
-- **Back to the truck:** tap **TRUCK MODE**, or just power the CYD up in the truck. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the truck again.
+- **Back to the vehicle:** tap **VEHICLE**, or just power the CYD up in the vehicle. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the vehicle again.
+- **Display settings** (on the web page): **Invert colours** (for a panel that shows a negative picture) and **Rotate 180°** (USB on the left; touch follows, no recalibration needed). They take effect at once and are remembered.
 
 Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install a new version while the current one runs.
 
@@ -48,7 +49,7 @@ Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install
 3. It pairs using PIN `1234`, or `0000` on the next try. Disconnect the adapter from your phone first: it accepts one connection at a time.
 4. The first protocol search can take up to 30 s.
 
-On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings per second shared between all values. The Silverado's CAN bus is much faster; the ELM327 clone is then the limit. RPM and speed are polled every other request. PIDs the truck doesn't support are skipped and retried once a minute.
+On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings per second shared between all values. The Silverado's CAN bus is much faster; the ELM327 clone is then the limit. RPM and speed are polled every other request. PIDs the vehicle doesn't support are skipped and retried once a minute.
 
 ## Install
 
@@ -77,4 +78,4 @@ Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`, TouchWifiPro
 
 ## Power
 
-Plug the CYD into a USB socket or 12V USB adapter in the truck. Don't wire it to the OBD port's 12V pin without a proper automotive buck converter.
+Plug the CYD into a USB socket or 12V USB adapter in the vehicle. Don't wire it to the OBD port's 12V pin without a proper automotive buck converter.
