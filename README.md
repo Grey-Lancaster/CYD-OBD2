@@ -39,7 +39,7 @@ Bring the CYD into the house to read its saved code history on your phone or com
 - **Firmware updates over WiFi:** `http://cyd-obd2.local/update` (ElegantOTA). Upload `CYD-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
 - **Back to the truck:** tap **TRUCK MODE**, or just power the CYD up in the truck. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the truck again.
 
-Flash layout (`partitions.csv`): two 1.94 MB app slots for OTA, with NVS (settings and history) at the same place as before. **Going from v0.4 or older to v0.5 needs one USB or web-installer flash** because the layout changed. After that, `/update` works.
+Flash layout (`partitions.csv`): two 1.94 MB app slots, so `/update` can install a new version while the current one runs.
 
 ## First start
 
