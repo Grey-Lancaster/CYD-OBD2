@@ -1,4 +1,4 @@
-# OBD2-2006-Hummer
+# CYD-OBD2
 
 OBD-II gauges and trouble-code reader for a **2006 Hummer H3** and a **2011 Chevy Silverado**, running on a 2.8" "Cheap Yellow Display" (ESP32-2432S028, ILI9341) and talking to a **Bluetooth Classic ELM327** adapter. The same CYD and dongle move between trucks.
 
@@ -33,7 +33,7 @@ On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings pe
 
 ## Install
 
-**Web installer:** <https://grey-lancaster.github.io/OBD2-2006-Hummer/>. Use Chrome or Edge, pick your board from the dropdown and click Install. You don't pick a vehicle: it is detected at runtime.
+**Web installer:** <https://grey-lancaster.github.io/CYD-OBD2/>. Use Chrome or Edge, pick your board from the dropdown and click Install. You don't pick a vehicle: it is detected at runtime.
 
 | Build | Board |
 |---|---|

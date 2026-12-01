@@ -67,7 +67,7 @@ jobs:
           body: |
             ## Easiest: the web installer
 
-            ### [➡ Open the Web Installer](https://grey-lancaster.github.io/OBD2-2006-Hummer/)
+            ### [➡ Open the Web Installer](https://grey-lancaster.github.io/CYD-OBD2/)
 
             Use **Chrome or Edge on a computer**, plug the CYD in by USB, pick your board and click Install.
 
