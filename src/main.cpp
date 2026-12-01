@@ -26,7 +26,7 @@
 #include <Preferences.h>
 #include "dtc_text.h"
 
-#define FW_VERSION "0.2"
+#define FW_VERSION "0.3"
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
 #define XPT2046_IRQ 36
@@ -40,7 +40,7 @@
 #define LED_G 16
 #define LED_B 17
 
-#define BL_PIN 21
+#define BL_PIN TFT_BL  // 21 on the 2.8" boards, 27 on the 3.5"
 #define BL_CHANNEL 0
 
 // Colours
@@ -184,6 +184,23 @@ static uint16_t median3(uint16_t a, uint16_t b, uint16_t c) {
   return a > b ? a : b;
 }
 
+#ifdef TOUCH_CS
+// 3.5" board: touch shares the display's SPI bus, so TFT_eSPI reads it (a bit-banged
+// driver would take over the display's pins). Raw 12-bit values go through the same
+// 5-point calibration as the 2.8" boards.
+static void xptBegin() {}
+
+static bool rawTouched(RawTouch &p) {
+  uint16_t z = tft.getTouchRawZ();
+  if (z < 350) return false;
+  uint16_t x, y;
+  tft.getTouchRaw(&x, &y);
+  p.xRaw = x;
+  p.yRaw = y;
+  p.zRaw = z;
+  return true;
+}
+#else
 static void xptBegin() {
   pinMode(XPT2046_MOSI, OUTPUT);
   pinMode(XPT2046_MISO, INPUT);
@@ -214,6 +231,7 @@ static bool rawTouched(RawTouch &p) {
   p.zRaw = z;
   return true;
 }
+#endif
 
 static bool solve3(const double A[3][3], const double b[3], double out[3]) {
   auto det = [](const double m[3][3]) {
@@ -1387,6 +1405,17 @@ void setup() {
   tft.init();
   tft.setRotation(1);  // landscape, USB on the right
   tft.fillScreen(C_BG);
+#ifdef ENV_CYD2B
+  // Gamma curve selection for the cyd2b panel (same as CYD-PhotoFrame)
+  tft.writecommand(0x26);
+  tft.writedata(2);
+  delay(120);
+  tft.writecommand(0x26);
+  tft.writedata(1);
+#endif
+  // Bigger panels (3.5"): draw the 320x240 layout centred. All drawing and the touch
+  // calibration use viewport coordinates, so nothing else needs to know.
+  if (tft.width() > W || tft.height() > H) tft.setViewport((tft.width() - W) / 2, (tft.height() - H) / 2, W, H);
   ledcSetup(BL_CHANNEL, 5000, 8);
   ledcAttachPin(BL_PIN, BL_CHANNEL);
 

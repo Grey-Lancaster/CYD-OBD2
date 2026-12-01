@@ -31,15 +31,28 @@ The dot at the top right is green when data is arriving, amber when the adapter 
 
 On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings per second shared between all values. The Silverado's CAN bus is much faster; the ELM327 clone is then the limit. RPM and speed are polled every other request. PIDs the truck doesn't support are skipped and retried once a minute.
 
+## Install
+
+**Web installer:** <https://grey-lancaster.github.io/OBD2-2006-Hummer/>. Use Chrome or Edge, pick your board from the dropdown and click Install. You don't pick a vehicle: it is detected at runtime.
+
+| Build | Board |
+|---|---|
+| `cyd` | 2.8" ILI9341, normal colours (standard CYD, try first) |
+| `cyd2usb` | 2.8" ST7789 ("2 USB" boards) |
+| `cyd2b` | 2.8" ILI9341, inverted colours |
+| `cyd35` | 3.5" ST7796 480×320. The 2.8" layout is drawn centred, and touch goes through TFT_eSPI because it shares the display's SPI bus. |
+
+Releases (`v*` tags) are built by GitHub Actions and carry `CYD-OBD-<build>-factory.bin` images (flash at offset 0).
+
 ## Build / flash
 
-PlatformIO, env `cyd` (`platform = espressif32@6.10.0`, Arduino-ESP32 2.0.17, `huge_app.csv` partitions):
+PlatformIO (`platform = espressif32@6.10.0`, Arduino-ESP32 2.0.17, `huge_app.csv` partitions):
 
 ```
 pio run -e cyd -t upload
 ```
 
-Prebuilt binaries are in `bin/`. On Windows, `.\flash.ps1` finds the CH340 port and flashes them with esptool.
+Prebuilt `cyd` binaries are in `bin/`. On Windows, `.\flash.ps1` finds the CH340 port and flashes them with esptool.
 
 Libraries: `bodmer/TFT_eSPI@2.5.43`, `powerbroker2/ELMDuino@3.4.1`. Trouble codes are parsed by this project rather than by ELMduino, because ELMduino's parser assumes the CAN reply layout and misreads J1850 replies.
 
