@@ -36,7 +36,7 @@ Bring the CYD into the house to read its saved code history on your phone or com
 - **When it starts:** the CYD always tries the truck's adapter first. If it can't reach it 3 times in a row (about a minute), or you tap **WIFI** on the connect or adapter screen, it switches to home mode. Bluetooth is shut down and WiFi starts.
 - **WiFi setup:** [TouchWifiProvisioner](https://github.com/Grey-Lancaster/TouchWifiProvisioner) (1.6.8). The CYD joins a saved network, or shows the on-screen picker and keyboard the first time. It remembers up to 5 networks. The **WIFI** button on the home screen opens the picker again.
 - **Web page:** `http://cyd-obd2.local` (or the IP shown on screen). It lists the saved code history for every vehicle, with full descriptions, status, drives and freeze frames. `/api/history` returns the same data as JSON.
-- **Firmware updates over WiFi:** `http://cyd-obd2.local/update` (ElegantOTA). Upload `firmware.bin` (the app only, not a `*-factory.bin`). Settings and history are kept.
+- **Firmware updates over WiFi:** `http://cyd-obd2.local/update` (ElegantOTA). Upload `CYD-OBD-<build>-firmware.bin` from the release (the app only, not a `*-factory.bin`). Settings and history are kept.
 - **Back to the truck:** tap **TRUCK MODE**, or just power the CYD up in the truck. If no WiFi network is found for 3 minutes and nobody touches the screen, it restarts and tries the truck again.
 
 Flash layout (`partitions.csv`): two 1.94 MB app slots for OTA, with NVS (settings and history) at the same place as before. **Going from v0.4 or older to v0.5 needs one USB or web-installer flash** because the layout changed. After that, `/update` works.
@@ -61,7 +61,7 @@ On the H3, J1850 VPW is slow (10.4 kbit/s), so expect roughly 5–10 readings pe
 | `cyd2b` | 2.8" ILI9341, inverted colours |
 | `cyd35` | 3.5" ST7796 480×320. The 2.8" layout is drawn centred, and touch goes through TFT_eSPI because it shares the display's SPI bus. |
 
-Releases (`v*` tags) are built by GitHub Actions and carry `CYD-OBD-<build>-factory.bin` images (flash at offset 0).
+Releases (`v*` tags) are built by GitHub Actions and carry `CYD-OBD-<build>-factory.bin` images (flash at offset 0) and `CYD-OBD-<build>-firmware.bin` app images for WiFi updates.
 
 ## Build / flash
 

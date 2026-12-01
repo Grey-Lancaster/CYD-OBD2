@@ -36,12 +36,14 @@ jobs:
           B=.pio/build/${{ matrix.env }}
           mkdir -p dist
           BOOT=$(find ~/.platformio/packages/framework-arduinoespressif32 -name boot_app0.bin | head -1)
-          # huge_app.csv layout: bootloader 0x1000, partitions 0x8000, otadata 0xe000, app 0x10000.
+          # partitions.csv layout: bootloader 0x1000, partitions 0x8000, otadata 0xe000, app0 0x10000.
           # The factory image is flashed at offset 0 (web installer / esptool).
           esptool.py --chip esp32 merge_bin \
             -o dist/CYD-OBD-${{ matrix.env }}-factory.bin \
             --flash_mode dio --flash_freq 40m --flash_size 4MB \
             0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT" 0x10000 $B/firmware.bin
+          # App-only image for WiFi updates (http://cyd-obd2.local/update).
+          cp $B/firmware.bin dist/CYD-OBD-${{ matrix.env }}-firmware.bin
           ls -l dist
 
       - uses: actions/upload-artifact@v4
@@ -85,3 +87,7 @@ jobs:
 
             `*-factory.bin` is the complete image, flashed at offset 0:
             `esptool.py --chip esp32 write_flash 0x0 CYD-OBD-cyd-factory.bin`
+
+            `*-firmware.bin` is the app only, for WiFi updates: open `http://cyd-obd2.local/update`
+            (home mode) and upload the one for your board. Settings and code history are kept.
+            Coming from v0.4 or older, do one USB / web-installer flash first (the flash layout changed in v0.5).
