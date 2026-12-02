@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5.6"
+#define FW_VERSION "0.5.7"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -83,10 +83,15 @@ struct Profile {
   const char *name;
   uint8_t banks;      // 1 = inline engine (no bank 2 trims to ask for)
   bool gmTransTemp;   // GM CAN trucks: transmission temp via Mode 22 from the TCM
+  bool diesel;        // compression ignition: no fuel trims, show boost instead
 };
 static const Profile PROF_H3 = {"H3", "Hummer H3", 1, false};
 static const Profile PROF_SILVERADO = {"SILV", "Silverado", 2, true};
 static const Profile PROF_GENERIC = {"GEN", "Vehicle", 2, false};
+static const Profile PROF_DIESEL = {"DSL", "Diesel", 2, false, true};
+static const Profile PROF_F73 = {"F73", "Ford 7.3L Diesel", 2, false, true};
+static const Profile PROF_F60 = {"F60", "Ford 6.0L Diesel", 2, false, true};
+static const Profile PROF_F64 = {"F64", "Ford 6.4L Diesel", 2, false, true};
 static const Profile *profile = &PROF_GENERIC;
 static String vin;          // empty if the vehicle did not report one
 static int vinYear = 0;
@@ -99,6 +104,7 @@ static String adapterName;
 static String protoText = "?";
 static String elmVersion = "?";
 static bool isCan = false;
+static bool isDiesel = false;  // set at connect (see detectDiesel)
 static bool invertColours = false;  // web page setting: invert relative to the build's default
 static bool flipped = false;        // web page setting: screen turned 180 degrees (USB on the left)
 
@@ -406,6 +412,7 @@ static bool getTap(int &x, int &y) {
 enum PidId {
   P_RPM, P_SPD, P_ECT, P_IAT, P_VOLT, P_LOAD, P_TPS, P_STFT, P_LTFT,             // GAUGES page
   P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_TRANS,                     // MORE page
+  P_BARO,                                                                         // diesels: for boost
   P_COUNT
 };
 
@@ -438,15 +445,42 @@ static float rdTiming() { return elm.timingAdvance(); }
 static float rdMaf() { return elm.mafRate(); }
 static float rdMap() { return (float)elm.manifoldPressure(); }
 static float rdFuel() { return elm.fuelLevel(); }
+static float rdBaro() { return (float)elm.absBaroPressure(); }
+
+// Mode 01 PID number of each value (0 = not a Mode 01 PID: battery volts come from the
+// adapter, trans temp is GM Mode 22).
+static const uint8_t PID_CODE[P_COUNT] = {0x0C, 0x0D, 0x05, 0x0F, 0, 0x04, 0x11, 0x06, 0x07,
+                                          0x08, 0x09, 0x0E, 0x10, 0x0B, 0x2F, 0, 0x33};
+
+// Which Mode 01 PIDs the engine computer says it supports (PIDs 00 / 20 / 40 bitmaps).
+// Some computers answer an unsupported PID with zeros instead of NO DATA (a 2001 Ford
+// diesel showed fuel trims of -100/-100), so values not in the map are never asked for.
+// The 4 bytes after "41 <base>" cover PIDs base+1 .. base+32, first byte's top bit = base+1,
+// so PID p is bit 7-((p-1)%8) of pidSup[(p-1)/8].
+static uint8_t pidSup[12];     // PIDs 0x01..0x60
+static bool pidMapKnown = false;
+
+static bool pidBit(uint8_t pid) {
+  return pid >= 1 && pid <= 0x60 && (pidSup[(pid - 1) / 8] & (0x80 >> ((pid - 1) % 8)));
+}
+
+static bool pidSupported(uint8_t pid) {
+  if (!pidMapKnown || pid == 0) return true;
+  return pidBit(pid);
+}
+
+static bool notSupported(int id) {
+  return pidMapKnown && PID_CODE[id] && !pidSupported(PID_CODE[id]);
+}
 
 // P_TRANS has no reader: it is a blocking GM-specific request (see readGmTransTemp).
 static Pid pids[P_COUNT] = {
   {rdRpm, nullptr},    {rdSpd, kphToMph},   {rdEct, cToF},       {rdIat, cToF},     {rdVolt, nullptr},
   {rdLoad, nullptr},   {rdTps, nullptr},    {rdStft, nullptr},   {rdLtft, nullptr},
   {rdStft2, nullptr},  {rdLtft2, nullptr},  {rdTiming, nullptr}, {rdMaf, nullptr},  {rdMap, nullptr},
-  {rdFuel, nullptr},   {nullptr, nullptr},
+  {rdFuel, nullptr},   {nullptr, nullptr},  {rdBaro, nullptr},
 };
-static const PidId COLD[] = {P_ECT, P_VOLT, P_IAT, P_LOAD, P_TPS, P_STFT, P_LTFT};
+static const PidId COLD[] = {P_ECT, P_VOLT, P_IAT, P_LOAD, P_TPS, P_STFT, P_LTFT, P_MAP, P_BARO};
 static const int N_COLD = sizeof(COLD) / sizeof(COLD[0]);
 static const PidId MORE_LIST[] = {P_STFT2, P_LTFT2, P_TIMING, P_MAF, P_MAP, P_FUEL, P_VOLT};
 static const int N_MORE = sizeof(MORE_LIST) / sizeof(MORE_LIST[0]);
@@ -474,6 +508,8 @@ static bool usable(int i) {
   Pid &p = pids[i];
   if (!p.read) return false;
   if ((i == P_STFT2 || i == P_LTFT2) && profile->banks < 2) return false;
+  if (notSupported(i)) return false;
+  if (i == P_BARO && !isDiesel) return false;
   if (p.unsupported && millis() >= p.retryAt) {
     p.unsupported = false;
     p.fails = 0;
@@ -510,6 +546,8 @@ static int nextPid() {
     if (s == 1 || s == 3) {
       for (int k = 0; k < N_COLD; k++) {
         int id = COLD[cold++ % N_COLD];
+        // gauges page: fuel trims on gas engines, boost (manifold + baro) on diesels
+        if (isDiesel ? (id == P_STFT || id == P_LTFT) : (id == P_MAP || id == P_BARO)) continue;
         if (usable(id)) return id;
       }
     }
@@ -628,6 +666,8 @@ static const Tile TILES[6] = {
   {4, 180, "Load (%)"},    {110, 180, "Throttle (%)"},   {216, 180, "Trim S/L (%)"},
 };
 
+static const Tile BOOST_TILE = {216, 180, "Boost (psi)"};  // replaces fuel trims on diesels
+
 static void drawTileFrame(const Tile &t) {
   tft.fillRoundRect(t.x, t.y, TILE_W, TILE_H, 6, C_PANEL);
   tft.setTextDatum(TL_DATUM);
@@ -641,7 +681,7 @@ static void drawGaugesStatic() {
   tft.setTextColor(C_LABEL, C_BG);
   tft.drawString("RPM", 168, 84, 2);
   tft.drawString("MPH", 312, 84, 2);
-  for (const Tile &t : TILES) drawTileFrame(t);
+  for (int i = 0; i < 6; i++) drawTileFrame(i == 5 && isDiesel ? BOOST_TILE : TILES[i]);
   for (Pid &p : pids) p.dirty = true;
 }
 
@@ -662,14 +702,14 @@ static void drawBigNumber(const Pid &p, int rightX, int maxW, int rounding) {
 
 static void drawRpmBar() {
   const int x = 8, y = 104, w = 304, h = 12;
-  const float maxRpm = 6000;
+  const int maxRpm = isDiesel ? 4000 : 6000;  // diesels redline around 3000-3500
   float v = pids[P_RPM].valid ? pids[P_RPM].value : 0;
   int fill = constrain((int)(v / maxRpm * w), 0, w);
-  uint16_t c = v < 4500 ? C_GOOD : (v < 5200 ? C_WARN : C_BAD);
+  uint16_t c = v < maxRpm * 0.75f ? C_GOOD : (v < maxRpm * 0.87f ? C_WARN : C_BAD);
   tft.fillRect(x, y, fill, h, c);
   tft.fillRect(x + fill, y, w - fill, h, C_PANEL);
   // 1000 rpm tick marks
-  for (int r = 1000; r < 6000; r += 1000) tft.drawFastVLine(x + r * w / 6000, y, h, C_BG);
+  for (int r = 1000; r < maxRpm; r += 1000) tft.drawFastVLine(x + r * w / maxRpm, y, h, C_BG);
 }
 
 static void drawTileValue(const Tile &t, const String &text, uint16_t color) {
@@ -681,7 +721,7 @@ static void drawTileValue(const Tile &t, const String &text, uint16_t color) {
 
 static void drawSimpleTile(const Tile &tile, PidId id, int decimals, uint16_t color) {
   const Pid &p = pids[id];
-  if (!p.valid) drawTileValue(tile, "--", C_EDGE);
+  if (!p.valid) drawTileValue(tile, notSupported(id) ? "n/a" : "--", C_EDGE);
   else drawTileValue(tile, String(p.value, decimals), color);
 }
 
@@ -694,7 +734,7 @@ static String signedInt(float v) {
 static void drawTrimTile(const Tile &tile, PidId sid, PidId lid) {
   const Pid &s = pids[sid], &l = pids[lid];
   if (!s.valid && !l.valid) {
-    drawTileValue(tile, "--", C_EDGE);
+    drawTileValue(tile, notSupported(sid) && notSupported(lid) ? "n/a" : "--", C_EDGE);
   } else {
     float worst = max(s.valid ? fabsf(s.value) : 0.0f, l.valid ? fabsf(l.value) : 0.0f);
     String txt = (s.valid ? signedInt(s.value) : String("-")) + "/" + (l.valid ? signedInt(l.value) : String("-"));
@@ -734,7 +774,17 @@ static void updateGauges() {
     drawSimpleTile(TILES[4], P_TPS, 0, C_TEXT);
     pids[P_TPS].dirty = false;
   }
-  if (pids[P_STFT].dirty || pids[P_LTFT].dirty) {
+  if (isDiesel && (pids[P_MAP].dirty || pids[P_BARO].dirty)) {
+    // boost = manifold absolute pressure - barometric (sea level if the truck doesn't report it)
+    const Pid &m = pids[P_MAP], &b = pids[P_BARO];
+    if (!m.valid) drawTileValue(BOOST_TILE, notSupported(P_MAP) ? "n/a" : "--", C_EDGE);
+    else {
+      float psi = (m.value - (b.valid ? b.value : 101.3f)) * 0.145038f;
+      if (psi < 0) psi = 0;
+      drawTileValue(BOOST_TILE, String(psi, 1), C_TEXT);
+    }
+    pids[P_MAP].dirty = pids[P_BARO].dirty = false;
+  } else if (!isDiesel && (pids[P_STFT].dirty || pids[P_LTFT].dirty)) {
     drawTrimTile(TILES[5], P_STFT, P_LTFT);
     pids[P_STFT].dirty = pids[P_LTFT].dirty = false;
   }
@@ -754,7 +804,8 @@ static void drawMoreStatic() {
   int y = 164;
   tft.drawString(String(profile->name) + (vinYear ? String(" ") + vinYear : String("")) + " (by " + detectedBy + ")", 8, y, 2);
   tft.setTextColor(C_EDGE, C_BG);
-  if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
+  if (isDiesel) tft.drawString("Diesel: no fuel trims. Boost is on GAUGES.", 8, y + 20, 2);
+  else if (profile->banks < 2) tft.drawString("Inline engine: no bank 2.", 8, y + 20, 2);
   if (profile->gmTransTemp) tft.drawString("Trans temp is GM-specific (experimental).", 8, y + 40, 2);
   else tft.drawString("Trans temp: GM CAN trucks only.", 8, y + 40, 2);
   for (Pid &p : pids) p.dirty = true;
@@ -1146,6 +1197,73 @@ static void detectVehicle(char protocolChar) {
     else profile = &PROF_GENERIC;
   }
   Serial.printf("Vehicle: %s (by %s)\n", profile->name, detectedBy.c_str());
+}
+
+// Supported-PID bitmaps (Mode 01 PID 00, 20, 40). Every module that answers is OR-ed in.
+// Replies: "41 <base> b1 b2 b3 b4" per module, back to back (see payloadBytes).
+static void readSupportedPids() {
+  memset(pidSup, 0, sizeof(pidSup));
+  pidMapKnown = false;
+  for (uint8_t base = 0x00; base <= 0x40; base += 0x20) {
+    if (base && !pidBit(base)) break;  // PID 20 / 40 = "the next range is supported"
+    char cmd[6];
+    snprintf(cmd, sizeof(cmd), "01%02X", base);
+    if (elm.sendCommand_Blocking(cmd) != ELM_SUCCESS) break;
+    uint8_t b[64];
+    int n = payloadBytes(elm.payload, b, sizeof(b));
+    bool got = false;
+    for (int i = 0; i + 5 < n;) {
+      if (b[i] == 0x41 && b[i + 1] == base) {
+        for (int k = 0; k < 4; k++) pidSup[base / 8 + k] |= b[i + 2 + k];
+        got = true;
+        i += 6;
+      } else {
+        i++;
+      }
+    }
+    if (!got) break;
+    if (base == 0x00) pidMapKnown = true;
+  }
+  Serial.printf("Supported PIDs known: %d, map %02X%02X%02X%02X %02X%02X%02X%02X\n", pidMapKnown, pidSup[0], pidSup[1],
+                pidSup[2], pidSup[3], pidSup[4], pidSup[5], pidSup[6], pidSup[7]);
+}
+
+// Ford diesels by the VIN's engine code (8th character) and model year.
+static const Profile *fordDieselByVin() {
+  if (vin.length() != 17) return nullptr;
+  String wmi = vin.substring(0, 3);
+  if (wmi != "1FT" && wmi != "1FD" && wmi != "3FT" && wmi != "3FD" && wmi != "1FM") return nullptr;
+  char e = vin[7];
+  if (e == 'F' && vinYear && vinYear <= 2003) return &PROF_F73;  // 7.3L Power Stroke (1999-2003)
+  if (wmi == "1FM") return nullptr;                                // Excursion: only the 7.3 is matched
+  if (e == 'P' && vinYear >= 2003 && vinYear <= 2007) return &PROF_F60;
+  if (e == 'R' && vinYear >= 2008 && vinYear <= 2010) return &PROF_F64;
+  return nullptr;
+}
+
+// Diesel if: a Ford diesel VIN (and no fuel trims reported), or the engine computer's
+// "compression ignition" flag (Mode 01 PID 01 byte B bit 3, newer computers), or it
+// supports neither fuel trims nor oxygen sensors (every gas OBD-II engine has both).
+static void detectDiesel() {
+  bool ciFlag = false;
+  if (elm.sendCommand_Blocking("0101") == ELM_SUCCESS) {
+    uint8_t b[64];
+    int n = payloadBytes(elm.payload, b, sizeof(b));
+    for (int i = 0; i + 3 < n; i++)
+      if (b[i] == 0x41 && b[i + 1] == 0x01) ciFlag |= (b[i + 3] & 0x08) != 0;
+  }
+  bool trims = pidSupported(0x06) || pidSupported(0x07);
+  bool o2 = false;
+  for (uint8_t q : {0x13, 0x1D, 0x14, 0x15, 0x24, 0x34}) o2 |= pidSupported(q);
+  const Profile *ford = fordDieselByVin();
+  bool noFuelControl = pidMapKnown && !trims && !o2;
+  isDiesel = (ford && !(pidMapKnown && trims)) || ciFlag || noFuelControl;
+  if (isDiesel) {
+    if (ford) profile = ford;
+    else if (profile == &PROF_GENERIC) profile = &PROF_DIESEL;
+  }
+  Serial.printf("Diesel: %d (VIN %d, flag %d, no trims/O2 %d) -> %s\n", isDiesel, ford != nullptr, ciFlag,
+                noFuelControl, profile->name);
 }
 
 static void drawCodesPage();
@@ -1826,6 +1944,9 @@ static void tryInit() {
   Serial.printf("ELM %s, protocol %s (%s)\n", elmVersion.c_str(), dpn.c_str(), protoText.c_str());
   showMessage("Talking to the vehicle", "Reading the VIN...", protoText);
   detectVehicle(pc);
+  showMessage("Talking to the vehicle", "Checking what it reports...", profile->name);
+  readSupportedPids();
+  detectDiesel();
   histStartDrive();
   // Check for codes once per connection, so the history builds up without tapping READ.
   showMessage("Talking to the vehicle", "Checking for trouble codes...", profile->name);

@@ -30,6 +30,10 @@ Photos from the 2006 Hummer H3 (engine idling, one stored misfire code):
 | **CODES** | Codes are read automatically each time the CYD connects, and again with **READ**. Shows the check-engine-light status, stored codes (red) and pending codes (amber). The tab label turns red or amber when codes are present. **Tap a code** for its full SAE description, its history and its freeze frame. **HISTORY** lists every code saved for this vehicle. **CLEAR** asks for confirmation first; clear with the engine off and the key on. |
 | **LINK** | Detected vehicle and VIN, adapter name and address, connection status, detected protocol, ELM version, readings per second, battery volts. Buttons: Reconnect, New adapter, Touch calibration. |
 
+**What the vehicle supports:** after connecting, the CYD asks the engine computer which live values it reports (Mode 01 PIDs 00/20/40). Anything it doesn't report shows **n/a** instead of a bogus number and isn't polled.
+
+**Diesels:** detected from the compression-ignition flag in PID 01, the Ford VIN engine code (7.3L / 6.0L / 6.4L Power Stroke), or no fuel trims and no O2 sensors. On a diesel the fuel-trim tile becomes **Boost (psi)** (manifold pressure minus barometric), and the RPM bar tops out at 4000. Untested on a real diesel yet.
+
 ### Trouble code details and history
 
 - **Descriptions:** 2,068 SAE generic powertrain codes (P0, P2, P3) are built in, so no internet is needed. They come from [fabiovila/OBDIICodes](https://github.com/fabiovila/OBDIICodes) (MIT License, Copyright (c) 2023 Fabio) via `tools/make_dtc_db.py`, plus short names for common codes and a few network (U) codes. Manufacturer-specific codes (P1xxx, most B/C/U) only get a category.
