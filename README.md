@@ -25,7 +25,7 @@ Photos from a real vehicle (engine idling, one stored misfire code):
 
 | Tab | What it shows |
 |---|---|
-| **GAUGES** | Big RPM (with bar) and MPH, then coolant °F, intake air °F, battery volts, engine load %, throttle %, fuel trims (short/long term, bank 1). Values turn amber or red when out of range. Tap the RPM/speed area to switch between day and night brightness. |
+| **GAUGES** | Big RPM (with bar) and MPH, then coolant °F, intake air °F, battery volts, engine load %, throttle %, fuel trims (short/long term, bank 1). Values turn amber or red when out of range. The screen is always at full brightness. |
 | **MORE** | Bank 2 fuel trims (V8 only; "n/a" on the H3), transmission temp °F (GM CAN trucks: Mode 22 PID 1940 from the TCM at 7E2, **experimental**), timing advance, MAF g/s, manifold pressure kPa, fuel level %. These are only polled while this page is open. |
 | **CODES** | Codes are read automatically each time the CYD connects, and again with **READ**. Shows the check-engine-light status, stored codes (red) and pending codes (amber). The tab label turns red or amber when codes are present. **Tap a code** for its full SAE description, its history and its freeze frame. **HISTORY** lists every code saved for this vehicle. **CLEAR** asks for confirmation first; clear with the engine off and the key on. |
 | **LINK** | Detected vehicle and VIN, adapter name and address, connection status, detected protocol, ELM version, readings per second, battery volts. Buttons: Reconnect, New adapter, Touch calibration. |

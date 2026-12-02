@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5.5"
+#define FW_VERSION "0.5.6"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
@@ -99,7 +99,6 @@ static String adapterName;
 static String protoText = "?";
 static String elmVersion = "?";
 static bool isCan = false;
-static bool dimmed = false;
 static bool invertColours = false;  // web page setting: invert relative to the build's default
 static bool flipped = false;        // web page setting: screen turned 180 degrees (USB on the left)
 
@@ -138,8 +137,9 @@ static void showMessage(const char *title, const String &l1 = "", const String &
   if (l2.length()) tft.drawString(l2, W / 2, 134, 2);
 }
 
+// Always full brightness (a tap-to-dim night mode was too easy to trigger by accident in the car).
 static void setBacklight() {
-  ledcWrite(BL_CHANNEL, dimmed ? 25 : 255);
+  ledcWrite(BL_CHANNEL, 255);
 }
 
 // Rotation, colour inversion and the 3.5" centred viewport. Safe to call again at any time.
@@ -627,7 +627,6 @@ static const Tile TILES[6] = {
   {4, 124, "Coolant (F)"}, {110, 124, "Intake air (F)"}, {216, 124, "Battery (V)"},
   {4, 180, "Load (%)"},    {110, 180, "Throttle (%)"},   {216, 180, "Trim S/L (%)"},
 };
-static const Btn GAUGE_TOP = {0, TAB_H, W, 90};  // tap: day / night brightness
 
 static void drawTileFrame(const Tile &t) {
   tft.fillRoundRect(t.x, t.y, TILE_W, TILE_H, 6, C_PANEL);
@@ -2185,7 +2184,6 @@ static void drawHome() {
   tft.drawString("just power it up in the vehicle.", 8, y + 18, 2);
   drawButton(HOME_BTNS[0], "VEHICLE", C_ACCENT);
   drawButton(HOME_BTNS[1], "WIFI", C_TEXT);
-  drawButton(HOME_BTNS[2], dimmed ? "BRIGHT" : "DIM", C_LABEL);
 }
 
 static void homeStartServices() {
@@ -2297,11 +2295,6 @@ static void homeTap(int x, int y) {
       homePickerOpen = false;
       drawHome();
     });
-  } else if (hit(HOME_BTNS[2], x, y)) {
-    dimmed = !dimmed;
-    prefs.putBool("dim", dimmed);
-    setBacklight();
-    drawHome();
   }
 }
 
@@ -2353,13 +2346,7 @@ static void handleTap(int x, int y) {
     }
   }
 
-  if (page == PG_GAUGES) {
-    if (hit(GAUGE_TOP, x, y)) {
-      dimmed = !dimmed;
-      prefs.putBool("dim", dimmed);
-      setBacklight();
-    }
-  } else if (page == PG_CODES) {
+  if (page == PG_CODES) {
     codesTap(x, y);
   } else if (page == PG_LINK) {
     if (hit(BTN_RECONNECT, x, y)) {
@@ -2402,7 +2389,7 @@ void setup() {
   ledcAttachPin(BL_PIN, BL_CHANNEL);
 
   prefs.begin("cydobd", false);
-  dimmed = prefs.getBool("dim", false);
+  prefs.remove("dim");  // old night-brightness setting (removed in 0.5.6)
   invertColours = prefs.getBool("inv", false);
   flipped = prefs.getBool("flip", false);
   applyDisplay();
