@@ -1,6 +1,6 @@
 {
-  "name": "CYD-OBD 0.5.7 (ILI9341, normal colours)",
-  "version": "0.5.7",
+  "name": "CYD-OBD 0.5.8 (ILI9341, normal colours)",
+  "version": "0.5.8",
   "new_install_prompt_erase": true,
   "builds": [
     {
