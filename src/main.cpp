@@ -33,7 +33,7 @@
 #include "esp_bt.h"
 #include "dtc_text.h"
 
-#define FW_VERSION "0.5.7"
+#define FW_VERSION "0.5.8"
 #define HOSTNAME "cyd-obd2"  // http://cyd-obd2.local in home mode
 
 // 2.8" CYD resistive touch (XPT2046 on its own pins, bit-banged)
